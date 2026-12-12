@@ -1,0 +1,373 @@
+"""Browse SteamGridDB artwork for one game, preview it, and apply or revert it.
+
+Every network call runs in a worker thread (QThreadPool) so the window never freezes.
+Results come back through Qt signals, which are delivered on the UI thread.
+"""
+from datetime import date
+from pathlib import Path
+from typing import Callable
+
+import httpx
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal
+from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+                               QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget)
+
+from steamart import apply, sgdb
+from steamart.artnames import Art
+from steamart.backup import BackupStore
+from steamart.steam.library import Game
+
+PAGE_SIZE = 50  # SteamGridDB returns up to 50 results per page
+TABS = [("Capsule", Art.CAPSULE, sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS),
+        ("Wide", Art.WIDE, sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS),
+        ("Hero", Art.HERO, sgdb.HERO_STYLES, sgdb.HERO_DIMENSIONS),
+        ("Logo", Art.LOGO, sgdb.LOGO_STYLES, ()),
+        ("Icon", Art.ICON, sgdb.ICON_STYLES, ())]
+# Steam only reads png/jpg (apply refuses webp), so don't offer webp at all.
+MIMES = ("image/png", "image/jpeg")
+
+
+class _Signals(QObject):
+    done = Signal(object, str, object)  # token, kind, result
+    failed = Signal(object, str, object)  # token, kind, exception
+
+
+class _Task(QRunnable):
+    """Run fn() off the UI thread and report the result or the exception."""
+
+    def __init__(self, fn, token, kind, current=lambda: True):
+        super().__init__()
+        self.fn, self.token, self.kind, self.current = fn, token, kind, current
+        self.signals = _Signals()  # owned by the task, so it outlives the dialog safely
+
+    def run(self):
+        if not self.current():  # skip work for a page the user already left
+            return
+        try:
+            result = self.fn()
+        except Exception as exc:  # shown to the user, never raised in a thread
+            self.signals.failed.emit(self.token, self.kind, exc)
+        else:
+            self.signals.done.emit(self.token, self.kind, result)
+
+
+def describe(exc: Exception) -> str:
+    """Friendly text for an error."""
+    if isinstance(exc, sgdb.InvalidKeyError):
+        return "Your SteamGridDB API key was rejected. Set a new one in Settings."
+    if isinstance(exc, sgdb.OfflineError):
+        return "Can't reach SteamGridDB — check your connection."
+    if isinstance(exc, httpx.HTTPError):
+        return f"Download failed: {exc}"
+    return str(exc) or exc.__class__.__name__
+
+
+class _Filters(QWidget):
+    """Filter controls for one tab."""
+
+    def __init__(self, name, art, styles, dimensions):
+        super().__init__()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.style = self._combo(f"{name} style", ["Any", *styles], row, "Style")
+        self.dims = self._combo(f"{name} dimensions", ["Default", *dimensions], row, "Size") if dimensions else None
+        self.kind = self._combo(f"{name} type", ["Static", "Animated", "Both"], row, "Type")
+        self.nsfw = QCheckBox("Allow NSFW")
+        self.humor = QCheckBox("Allow humor")
+        self.humor.setChecked(True)
+        for box in (self.nsfw, self.humor):
+            box.setAccessibleName(f"{name}: {box.text()}")
+            row.addWidget(box)
+        row.addStretch()
+
+    @staticmethod
+    def _combo(name, items, row, label):
+        combo = QComboBox()
+        combo.addItems(items)
+        combo.setAccessibleName(name)
+        row.addWidget(QLabel(label))
+        row.addWidget(combo)
+        return combo
+
+    def changed(self, slot):
+        for combo in (self.style, self.dims, self.kind):
+            if combo:
+                combo.currentIndexChanged.connect(slot)
+        self.nsfw.toggled.connect(slot)
+        self.humor.toggled.connect(slot)
+
+    def query(self) -> dict:
+        pick = lambda c: () if c is None or c.currentIndex() == 0 else (c.currentText(),)  # noqa: E731
+        kind = self.kind.currentText().lower()
+        return dict(styles=pick(self.style), dimensions=pick(self.dims), mimes=MIMES,
+                    types=sgdb.TYPES if kind == "both" else (kind,),
+                    nsfw="true" if self.nsfw.isChecked() else "false", humor="any" if self.humor.isChecked() else "false")
+
+
+class ArtBrowser(QDialog):
+    applied = Signal()  # after any successful apply or revert, so the main window can reload thumbnails
+
+    def __init__(self, game: Game, grid: Path, client: sgdb.Client, http: httpx.Client, store: BackupStore,
+                 steam_running: Callable[[], bool], parent=None):
+        super().__init__(parent)
+        self.game, self.grid, self.client, self.http = game, grid, client, http
+        self.store, self.steam_running = store, steam_running
+        self.pool = QThreadPool.globalInstance()
+        self.page = 0
+        self._token = 0  # bumped on every load; results from older loads are ignored
+        self._pix: dict[int, QPixmap] = {}
+        self._game_id = None  # SteamGridDB id, only needed for shortcuts
+        self.setWindowTitle(f"Artwork — {game.name}")
+        self.resize(900, 650)
+        self._build()
+        self._refresh_revert()
+        if game.kind == "shortcut":
+            self._status("Searching SteamGridDB…")
+            self._run(lambda: self.client.search(game.name), self._token, "search")
+        else:
+            self._load()
+
+    # --- layout ---
+    def _build(self):
+        layout = QVBoxLayout(self)
+        self.match = QComboBox()
+        self.match.setAccessibleName("SteamGridDB match")
+        self.match.currentIndexChanged.connect(lambda _: self._load(reset=True))
+        if self.game.kind == "shortcut":
+            row = QHBoxLayout()
+            row.addWidget(QLabel("Match"))
+            row.addWidget(self.match, 1)
+            layout.addLayout(row)
+
+        self.tabs = QTabWidget()
+        self.tabs.setAccessibleName("Artwork type")
+        self.filters = []
+        for name, art, styles, dims in TABS:
+            f = _Filters(name, art, styles, dims)
+            if art in sgdb.DEFAULT_DIMENSIONS:
+                f.dims.setToolTip("Default uses the standard sizes for this art type")
+            f.changed(lambda *_: self._load(reset=True))
+            self.filters.append(f)
+            self.tabs.addTab(f, name)
+        self.tabs.currentChanged.connect(lambda _: self._load(reset=True))
+        layout.addWidget(self.tabs)
+
+        self.results = QListWidget()
+        self.results.setViewMode(QListWidget.IconMode)
+        self.results.setResizeMode(QListWidget.Adjust)
+        self.results.setMovement(QListWidget.Static)
+        self.results.setIconSize(QSize(150, 150))
+        self.results.setAccessibleName("Artwork results")
+        self.results.currentItemChanged.connect(self._select)
+        layout.addWidget(self.results, 1)
+
+        pager = QHBoxLayout()
+        self.prev = QPushButton("Prev")
+        self.next = QPushButton("Next")
+        self.prev.setAccessibleName("Previous page")
+        self.next.setAccessibleName("Next page")
+        self.page_label = QLabel("Page 1")
+        self.prev.clicked.connect(lambda: self._go(-1))
+        self.next.clicked.connect(lambda: self._go(1))
+        for w in (self.prev, self.page_label, self.next):
+            pager.addWidget(w)
+        pager.addStretch()
+        layout.addLayout(pager)
+
+        preview = QHBoxLayout()
+        self.preview = QLabel("Select artwork to preview it")
+        self.preview.setAccessibleName("Preview")
+        self.preview.setFixedSize(220, 220)
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setFrameShape(QLabel.Box)
+        info = QVBoxLayout()
+        self.details = QLabel("")
+        self.details.setAccessibleName("Artwork details")
+        self.link = QLabel("")
+        self.link.setOpenExternalLinks(True)  # SteamGridDB requires attribution
+        self.link.setAccessibleName("View on SteamGridDB link")
+        info.addWidget(self.details)
+        info.addWidget(self.link)
+        info.addStretch()
+        preview.addWidget(self.preview)
+        preview.addLayout(info, 1)
+        layout.addLayout(preview)
+
+        buttons = QHBoxLayout()
+        self.apply_btn = QPushButton("Apply")
+        self.apply_btn.setAccessibleName("Apply selected artwork")
+        self.apply_btn.setEnabled(False)
+        self.apply_btn.clicked.connect(lambda: self._apply(force=False))
+        self.revert_btn = QPushButton("Revert this game")
+        self.revert_btn.setAccessibleName("Revert this game to its original artwork")
+        self.revert_btn.clicked.connect(self._revert)
+        self.status = QLabel("")
+        self.status.setAccessibleName("Status")
+        self.status.setWordWrap(True)
+        buttons.addWidget(self.apply_btn)
+        buttons.addWidget(self.revert_btn)
+        buttons.addWidget(self.status, 1)
+        layout.addLayout(buttons)
+
+    # --- threading ---
+    def _run(self, fn, token, kind, current=lambda: True):
+        task = _Task(fn, token, kind, current)
+        task.signals.done.connect(self._on_done)
+        task.signals.failed.connect(self._on_failed)
+        self.pool.start(task)
+
+    def _status(self, text):
+        self.status.setText(text)
+
+    # --- loading a page ---
+    def _go(self, step):
+        self.page = max(0, self.page + step)
+        self._load()
+
+    def _load(self, reset=False):
+        if reset:
+            self.page = 0
+        if self.game.kind == "shortcut" and self.match.currentData() is None:
+            return  # still waiting for the search
+        self._token += 1
+        token = self._token
+        index = self.tabs.currentIndex()
+        art = TABS[index][1]
+        query = self.filters[index].query()
+        ids = {"game_id": self.match.currentData()} if self.game.kind == "shortcut" else {"steam_appid": self.game.appid}
+        self.results.clear()
+        self._pix.clear()
+        self.apply_btn.setEnabled(False)
+        self.prev.setEnabled(False)
+        self.next.setEnabled(False)
+        self.page_label.setText(f"Page {self.page + 1}")
+        self._status("Loading…")
+        page = self.page
+        self._run(lambda: (art, self.client.assets(art, **ids, **query, page=page)), token, "assets",
+                  lambda: token == self._token)
+
+    def _on_done(self, token, kind, result):
+        if kind == "search":
+            return self._on_search(result)
+        if kind == "apply":
+            return self._on_applied(result)
+        if token != self._token:
+            return  # stale: the user changed filters or page since this was requested
+        if kind == "assets":
+            self._show_assets(*result)
+        elif kind == "thumb":
+            self._set_thumb(*result)
+
+    def _on_failed(self, token, kind, exc):
+        if kind == "apply":
+            return self._apply_failed(exc)
+        if kind == "thumb" or token != self._token:
+            return  # a bad thumbnail just keeps its placeholder
+        self.prev.setEnabled(self.page > 0)
+        self._status(describe(exc))
+
+    def _on_search(self, games):
+        self.match.blockSignals(True)
+        for g in games if isinstance(games, list) else []:
+            year = g.get("release_date")
+            year = f" ({date.fromtimestamp(year).year})" if isinstance(year, int) else ""
+            self.match.addItem(f"{g.get('name', '?')}{year}", g.get("id"))
+        self.match.blockSignals(False)
+        if self.match.count():
+            self._load(reset=True)
+        else:
+            self._status("No artwork matches these filters.")
+
+    def _show_assets(self, art, assets):
+        self.art = art
+        self.prev.setEnabled(self.page > 0)
+        self.next.setEnabled(len(assets) >= PAGE_SIZE)
+        if not assets:
+            self._status("No artwork matches these filters.")
+            return
+        self._status(f"{len(assets)} results")
+        placeholder = self.style().standardIcon(self.style().StandardPixmap.SP_FileIcon)
+        for asset in assets:
+            item = QListWidgetItem(placeholder, "")
+            item.setData(Qt.UserRole, asset)
+            self.results.addItem(item)
+            fn = lambda a=asset: (a["id"], self.client.thumbnail(a["thumb"]))  # noqa: E731
+            self._run(fn, self._token, "thumb", lambda t=self._token: t == self._token)
+
+    def _set_thumb(self, asset_id, data):
+        pix = QPixmap()
+        if not pix.loadFromData(data):
+            return  # keep the placeholder
+        self._pix[asset_id] = pix
+        for i in range(self.results.count()):
+            item = self.results.item(i)
+            if item.data(Qt.UserRole)["id"] == asset_id:
+                item.setIcon(QIcon(pix))
+                if item is self.results.currentItem():
+                    self._select(item)
+
+    # --- preview ---
+    def _select(self, item, _previous=None):
+        asset = item.data(Qt.UserRole) if item else None
+        self.apply_btn.setEnabled(asset is not None)
+        if asset is None:
+            return
+        pix = self._pix.get(asset["id"])
+        if pix:
+            self.preview.setPixmap(pix.scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            self.preview.setText("Loading…")
+        author = (asset.get("author") or {}).get("name", "unknown")
+        self.details.setText(f"Size: {asset.get('width', '?')}x{asset.get('height', '?')}\n"
+                             f"Style: {asset.get('style', '?')}\nScore: {asset.get('score', 0)}\nBy: {author}")
+        self.link.setText(f'<a href="{sgdb.asset_page(self.art, asset["id"])}">View on SteamGridDB</a>')
+
+    # --- apply / revert ---
+    def _apply(self, force):
+        item = self.results.currentItem()
+        if not item:
+            return
+        asset, art = item.data(Qt.UserRole), self.art
+
+        def work():
+            data = apply.download(asset["url"], self.http)
+            apply.apply_image(self.grid, self.game.appid, art, data, self.store, self.steam_running, force)
+            return art
+
+        self.apply_btn.setEnabled(False)
+        self._status("Applying…")
+        self._run(work, None, "apply")
+
+    def _on_applied(self, art):
+        self.apply_btn.setEnabled(self.results.currentItem() is not None)
+        self._status(f"Applied new {art.name.lower()} art.")
+        self._refresh_revert()
+        self.applied.emit()
+
+    def _apply_failed(self, exc):
+        self.apply_btn.setEnabled(self.results.currentItem() is not None)
+        if isinstance(exc, apply.SteamRunningError):
+            ask = QMessageBox.question(self, "Steam is running",
+                                       "Steam is running. Changes may not show until Steam restarts. Apply anyway?")
+            if ask == QMessageBox.Yes:
+                return self._apply(force=True)
+            return self._status("Not applied.")
+        self._status(describe(exc))
+        QMessageBox.warning(self, "Couldn't apply artwork", describe(exc))
+
+    def _revert(self):
+        ask = QMessageBox.question(self, "Revert this game", f"Restore the original artwork for {self.game.name}?")
+        if ask != QMessageBox.Yes:
+            return
+        try:
+            self.store.revert(self.grid, self.game.appid)
+        except OSError as exc:
+            self._status(f"Revert failed: {exc}")
+            return
+        self._status("Reverted to the original artwork.")
+        self._refresh_revert()
+        self.applied.emit()
+
+    def _refresh_revert(self):
+        self.revert_btn.setEnabled(self.game.appid in self.store.games())
