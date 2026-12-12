@@ -310,3 +310,27 @@ def test_animated_query_params(tmp_path):
     assert got[0]["mime"] == "image/webp"
     with pytest.raises(ValueError):
         c.assets(Art.HERO, steam_appid=440, types=("animated,static&nsfw=true",))
+
+
+def test_video_thumbnail_is_never_downloaded(tmp_path):
+    # SteamGridDB previews animated art as .webm: no image decoder reads it, so don't spend megabytes on it.
+    calls = []
+    c = make(lambda r: calls.append(1) or png_handler(r), tmp_path)
+    for url in ("https://cdn2.steamgriddb.com/logo_thumb/a.webm", "https://cdn2.steamgriddb.com/thumb/b.MP4?x=1"):
+        assert sgdb.is_video(url)
+        with pytest.raises(sgdb.SGDBError):
+            c.thumbnail(url)
+    assert calls == []
+    assert not sgdb.is_video(GOOD["thumb"]) and not sgdb.is_video(None)
+
+
+def test_thumbnail_wrong_type_refused_before_body(tmp_path):
+    read = []
+
+    def body():
+        read.append(1)
+        yield b"\x1a\x45\xdf\xa3" + b"0" * 100
+    c = make(lambda r: httpx.Response(200, content=body(), headers={"Content-Type": "video/webm"}), tmp_path)
+    with pytest.raises(sgdb.SGDBError):
+        c.thumbnail(GOOD["thumb"])
+    assert read == []

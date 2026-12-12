@@ -1,4 +1,5 @@
 """ArtBrowser dialog (offscreen) with a fake SteamGridDB."""
+import base64
 import json
 import os
 import threading
@@ -347,3 +348,75 @@ def test_animated_type_asks_for_webp_except_icons(tmp_path):
     dlg.filters[4].kind.setCurrentText("Animated")
     settle(dlg)
     assert "/icons/" in api() and "types=animated" in api() and "webp" not in api()
+
+
+# 400x100, frame 0 red, frame 1 blue (made with Pillow, which the app doesn't depend on)
+ANIM_WEBP = base64.b64decode(
+    "UklGRoQAAABXRUJQVlA4WAoAAAACAAAAjwEAYwAAQU5JTQYAAAAAAAAAAABBTk1GKAAAAAAAAAAAAI8BAGMAAGQAAAJWUDhMDwAAAC+PwRgABxD9"
+    "j/4HIqL/AQBBTk1GKAAAAAAAAAAAAI8BAGMAAGQAAABWUDhMDwAAAC+PwRgABxDR//4HIqL/AQA=")
+ANIM_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAZAAAABkCAIAAAAnqfEgAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAGQAAAAZAAAAAAAAAAAAAEA"
+    "CgAAEBCT/AAAAWJJREFUeJzt1EENACAQwDDAv+fDAj+ypFWw1/YsgIbzOwDglWEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhA"
+    "hmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYF"
+    "ZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFY"
+    "QIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmG"
+    "BWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZFyLRQHH85pHcAAAABpmY1RMAAAAAQAAAZAAAABkAAAAAAAAAAAAAQAKAACLY3koAAABZ2ZkQVQA"
+    "AAACeJzt1EENACAQwLAD/57BAj+ypFWw19bMGYCC/TsA4JVhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBh"
+    "WECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZ"
+    "hgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQ"
+    "YVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEB"
+    "GYYFZBgWkGFYQIZhARmGBWRciUcBx+wB82wAAAAASUVORK5CYII=")
+
+
+@pytest.mark.parametrize("data", [ANIM_WEBP, ANIM_PNG])
+def test_animated_thumbnail_decodes_first_frame_small(data):
+    img = art_browser._decode(data)
+    assert (img.width(), img.height()) == (art_browser.PREVIEW, 55)
+    assert img.pixelColor(10, 10).name() == "#ff0000"  # frame 0 (red), not frame 1 (blue)
+
+
+def anim_thumbs(r):
+    if r.url.path.startswith("/t/"):
+        return httpx.Response(200, content=ANIM_WEBP, headers={"Content-Type": "image/webp"})
+
+
+def test_thumbnails_decode_off_the_ui_thread(tmp_path, monkeypatch):
+    threads = []
+    real = art_browser._decode
+    monkeypatch.setattr(art_browser, "_decode", lambda data: threads.append(threading.current_thread()) or real(data))
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), anim_thumbs)
+    assert len(threads) == 2 and threading.main_thread() not in threads
+    assert dlg._pix[1].width() == art_browser.PREVIEW  # the UI thread only ever gets the small image
+    assert dlg.results.item(0).text() == "" and not dlg.results.item(0).icon().isNull()
+
+
+def test_thumbnails_come_from_cache_next_time(tmp_path):
+    make(tmp_path, Game(620, "Portal 2"), anim_thumbs)
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), anim_thumbs)
+    assert not [u for u in dlg.urls if "/t/" in u]
+    assert dlg._pix[1].width() == art_browser.PREVIEW
+
+
+def test_video_thumbnail_shows_text_without_download(tmp_path):
+    def h(r):
+        if r.url.path.startswith("/api/v2/grids/"):
+            return httpx.Response(200, json={"success": True, "data": [
+                {"id": 1, "score": 1, "url": f"{CDN}/grid/1.webp", "thumb": f"{CDN}/thumb/1.webm"}]})
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), h)
+    assert not [u for u in dlg.urls if "/thumb/" in u]
+    assert dlg.results.item(0).text() == art_browser.ANIMATED_TEXT
+    dlg.results.setCurrentRow(0)
+    assert dlg.preview.text() == art_browser.ANIMATED_TEXT and dlg.apply_btn.isEnabled()
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(200, content=b"\x1a\x45\xdf\xa3webm", headers={"Content-Type": "video/webm"}),
+    httpx.Response(200, content=PNG_1X1 + b"0" * sgdb.MAX_IMAGE, headers={"Content-Type": "image/png"}),
+    httpx.Response(200, content=b"\x89PNG\r\n\x1a\nbroken", headers={"Content-Type": "image/png"}),
+    httpx.Response(404),
+])
+def test_unusable_thumbnail_says_no_preview(tmp_path, response):
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), lambda r: response if r.url.path.startswith("/t/") else None)
+    assert [dlg.results.item(i).text() for i in range(2)] == [art_browser.NO_PREVIEW_TEXT] * 2
+    dlg.results.setCurrentRow(0)
+    assert dlg.preview.text() == art_browser.NO_PREVIEW_TEXT

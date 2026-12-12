@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Callable
 
 import httpx
-from PySide6.QtCore import QObject, QRunnable, QSettings, QSize, Qt, QThreadPool, Signal
-from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtCore import QBuffer, QByteArray, QObject, QRunnable, QSettings, QSize, Qt, QThreadPool, Signal
+from PySide6.QtGui import QColor, QIcon, QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QFrame, QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget)
 
@@ -27,9 +27,12 @@ TABS = [("Capsule", Art.CAPSULE, sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS),
         ("Icon", Art.ICON, sgdb.ICON_STYLES, ())]
 # Static art stays plain PNG/JPEG. Animated art is APNG (image/png) or WebP, which apply saves as .png
 # (SteamGridDB's own advice). SteamGridDB icons can't be WebP, so icons never ask for it.
-# Thumbnails show the first frame only.
+# Thumbnails show the first frame only. Animated art's thumbnail is a .webm video, so it gets a text tile instead.
 MIMES = ("image/png", "image/jpeg")
 ANIMATED_MIMES = (*MIMES, "image/webp")
+PREVIEW = 220  # preview pane size; thumbnails are decoded no bigger than this
+ANIMATED_TEXT = "Animated — no preview"
+NO_PREVIEW_TEXT = "No preview"
 BANNER_KEY = "browser/first_load_banner_dismissed"
 BANNER_TEXT = ("First load downloads previews from SteamGridDB — this can take a few seconds. "
                "After that they're cached and load instantly.")
@@ -87,6 +90,17 @@ def _placeholder(size=150) -> QPixmap:
     pix = QPixmap(size, size)
     pix.fill(QColor("#1e2638"))
     return pix
+
+
+def _decode(data: bytes, box=PREVIEW) -> QImage:
+    """First frame of an image, shrunk to fit box. Runs in a worker: QImage is safe off the UI thread, QPixmap isn't."""
+    buf = QBuffer()
+    buf.setData(QByteArray(data))
+    reader = QImageReader(buf)
+    size = reader.size()
+    if size.isValid() and (size.width() > box or size.height() > box):
+        reader.setScaledSize(size.scaled(box, box, Qt.KeepAspectRatio))
+    return reader.read()  # animated WebP/APNG: frame 0 only
 
 
 def _year(stamp) -> str:
@@ -263,7 +277,7 @@ class ArtBrowser(QDialog):
         preview = QHBoxLayout()
         self.preview = QLabel("Select artwork to preview it")
         self.preview.setAccessibleName("Preview")
-        self.preview.setFixedSize(220, 220)
+        self.preview.setFixedSize(PREVIEW, PREVIEW)
         self.preview.setAlignment(Qt.AlignCenter)
         self.preview.setStyleSheet("border: 1px solid #2e3a52; border-radius: 6px;")
         info = QVBoxLayout()
@@ -407,23 +421,33 @@ class ArtBrowser(QDialog):
         self._status(f"{len(assets)} artworks — click one to preview it")
         placeholder = QIcon(_placeholder())
         for asset in assets:
-            item = QListWidgetItem(placeholder, "Loading…")
+            video = sgdb.is_video(asset["thumb"])
+            item = QListWidgetItem(placeholder, ANIMATED_TEXT if video else "Loading…")
             item.setData(Qt.UserRole, asset)
             self.results.addItem(item)
-            fn = lambda a=asset: (a["id"], self.client.thumbnail(a["thumb"]))  # noqa: E731
-            self._run(fn, self._token, "thumb", lambda t=self._token: t == self._token,
-                      self.thumb_pool)  # list order = visible order, and the pool starts tasks FIFO
+            if not video:
+                self._run(lambda a=asset: self._fetch_thumb(a), self._token, "thumb",
+                          lambda t=self._token: t == self._token,
+                          self.thumb_pool)  # list order = visible order, and the pool starts tasks FIFO
 
-    def _set_thumb(self, asset_id, data):
-        pix = QPixmap()
-        if not pix.loadFromData(data):
-            return  # keep the placeholder
-        self._pix[asset_id] = pix
+    def _fetch_thumb(self, asset):
+        """Worker thread: download and decode one thumbnail. (id, None) when there's nothing to show."""
+        try:
+            image = _decode(self.client.thumbnail(asset["thumb"]))
+        except Exception:  # offline, oversize or not an image: the tile says "No preview" instead of loading forever
+            image = None
+        return asset["id"], None if image is None or image.isNull() else image
+
+    def _set_thumb(self, asset_id, image):
+        pix = None if image is None else QPixmap.fromImage(image)
+        if pix:
+            self._pix[asset_id] = pix
         for i in range(self.results.count()):
             item = self.results.item(i)
             if item.data(Qt.UserRole)["id"] == asset_id:
-                item.setIcon(QIcon(pix))
-                item.setText("")
+                if pix:
+                    item.setIcon(QIcon(pix))
+                item.setText("" if pix else NO_PREVIEW_TEXT)
                 if item is self.results.currentItem():
                     self._select(item)
 
@@ -437,7 +461,7 @@ class ArtBrowser(QDialog):
         if pix:
             self.preview.setPixmap(pix.scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
         else:
-            self.preview.setText("Loading…")
+            self.preview.setText(item.text())  # the tile's own "Loading…" or why there's no preview
         author = asset.get("author")
         author = (author.get("name") if isinstance(author, dict) else None) or "unknown"
         self.details.setText(f"{asset.get('width', '?')} × {asset.get('height', '?')} px\n"

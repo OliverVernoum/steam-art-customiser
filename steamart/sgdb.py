@@ -68,6 +68,11 @@ def is_sgdb_url(url):
     return p.scheme == "https" and bool(p.hostname) and p.hostname.endswith(".steamgriddb.com")
 
 
+def is_video(url):
+    """True for a thumbnail that is a video: SteamGridDB previews animated art as .webm, which no image decoder reads."""
+    return isinstance(url, str) and urllib.parse.urlsplit(url).path.lower().endswith((".webm", ".mp4"))
+
+
 def _int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
@@ -149,8 +154,10 @@ class Client:
                 now = self._next_ok
             self._next_ok = now + self._min_interval
 
-    def _send(self, url, params=None, *, stream_cap=None, headers=None, paced=True):
-        """GET with retries (and API spacing unless paced=False). Returns (response, body bytes)."""
+    def _send(self, url, params=None, *, stream_cap=None, headers=None, paced=True, want_type=None):
+        """GET with retries (and API spacing unless paced=False). Returns (response, body bytes).
+
+        want_type: a Content-Type prefix; any other type is refused before the body is downloaded."""
         for attempt in range(self._max_retries + 1):
             if paced:
                 self._wait_turn()
@@ -158,6 +165,9 @@ class Client:
             try:
                 with self._http.stream("GET", url, params=params, headers=headers) as r:
                     body = b""
+                    ctype = r.headers.get("Content-Type", "")
+                    if want_type and r.status_code < 400 and not ctype.startswith(want_type):
+                        raise SGDBError("not an image", r.status_code)
                     if r.status_code < 400 or r.status_code in (401, 403, 404):
                         cap = stream_cap or MAX_JSON
                         for chunk in r.iter_bytes():
@@ -288,14 +298,14 @@ class Client:
     def thumbnail(self, url) -> bytes:
         if not is_sgdb_url(url):
             raise SGDBError("refusing to fetch image from that host")
+        if is_video(url):  # don't download megabytes of video only to reject them
+            raise SGDBError("animated preview is a video")
         cp = self._cache_path("thumbs", url)
         cached = self._read(cp)
         if cached is not None and len(cached) <= MAX_IMAGE and (cached.startswith(_MAGIC) or _is_webp(cached)):
             return cached
         with self._thumb_slots:
-            resp, body = self._send(url, stream_cap=MAX_IMAGE, paced=False)
-        if not resp.headers.get("Content-Type", "").startswith("image/"):
-            raise SGDBError("not an image")
+            _, body = self._send(url, stream_cap=MAX_IMAGE, paced=False, want_type="image/")
         if not (body.startswith(_MAGIC) or _is_webp(body)):
             raise SGDBError("unrecognised image data")
         self._write(cp, body)

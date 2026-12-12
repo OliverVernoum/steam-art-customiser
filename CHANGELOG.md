@@ -3,6 +3,18 @@
 Each `## vX.Y.Z` section becomes that version's GitHub release notes. Pushing a version bump in `pyproject.toml`
 to main publishes the release automatically (see `.github/workflows/release.yml`), so write the section first.
 
+## v1.2.1
+
+**Animated art no longer loads forever.** If you have 1.2.0, the app offers this update itself.
+
+- **Fixed:** animated logos (and other animated art) sat on "Loading…" forever. SteamGridDB's previews for
+  animated art are short videos, which the app downloaded (about 2 MB each) and then couldn't show. The browser now
+  marks them "Animated — no preview" instantly and skips the download: in a 50-image test, from 17 seconds and
+  105 MB to instant.
+- Previews are now decoded and shrunk in the background, so the art browser stays smooth while they load
+  (about 15× less work on screen for animated images).
+- Previews that can't be shown now say "No preview" instead of "Loading…".
+
 ## v1.2.0
 
 **A friendlier, faster, better-looking app.** Download the file for your computer under Assets. On Windows, run the
