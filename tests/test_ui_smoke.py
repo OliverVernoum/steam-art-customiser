@@ -5,7 +5,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest  # noqa: E402
 
 pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)  # skips if system Qt libs (libEGL) are missing
-from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtWidgets import QApplication, QInputDialog, QLabel, QMessageBox  # noqa: E402
 
 from steamart.ui.main_window import MainWindow  # noqa: E402
 from tests.fakesteam import make_fake_steam  # noqa: E402
@@ -20,13 +21,13 @@ def test_games_and_filters(app, tmp_path, monkeypatch):
     monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
     w = MainWindow()
     assert w.current_account().id3 == "22202"
-    assert w.proxy.rowCount() == 3
+    assert w.proxy.rowCount() == 5
     w.search.setText("portal")
     assert w.proxy.rowCount() == 2
     w.search.setText("")
     w.missing.setChecked(True)
     names = [w.proxy.index(i, 0).data() for i in range(w.proxy.rowCount())]
-    assert "Portal 2" not in names and len(names) == 2
+    assert "Portal 2" not in names and len(names) == 4
 
 
 def test_steam_not_found(app, tmp_path, monkeypatch):
@@ -36,3 +37,60 @@ def test_steam_not_found(app, tmp_path, monkeypatch):
     w = MainWindow()
     assert isinstance(w.centralWidget(), QLabel)
     assert "Steam not found" in w.centralWidget().text()
+
+
+def test_shortcuts_and_kind_filter(app, tmp_path, monkeypatch):
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    w = MainWindow()
+    names = [w.proxy.index(i, 0).data() for i in range(5)]
+    assert "My Emu Game" in names and "Retro Thing" in names
+    idx = w.proxy.index(names.index("Retro Thing"), 0)
+    assert idx.data(Qt.ToolTipRole) == "Non-Steam shortcut"
+    w.kind_box.setCurrentIndex(2)
+    assert w.proxy.rowCount() == 2
+    w.kind_box.setCurrentIndex(1)
+    assert w.proxy.rowCount() == 3
+
+
+def test_account_switch_reloads(app, tmp_path, monkeypatch):
+    steam = make_fake_steam(tmp_path)
+    (steam / "userdata" / "5").mkdir()
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(steam))
+    w = MainWindow()
+    assert w.proxy.rowCount() == 5
+    w.account_box.setCurrentIndex(next(i for i in range(w.account_box.count()) if w.account_box.itemData(i).id3 == "5"))
+    assert w.proxy.rowCount() == 3  # no shortcuts for this account
+
+
+def test_api_key_dialog(app, tmp_path, monkeypatch):
+    import keyring
+    from keyring.backend import KeyringBackend
+
+    class Mem(KeyringBackend):
+        priority = 1
+        d = {}
+
+        def get_password(self, s, u):
+            return self.d.get((s, u))
+
+        def set_password(self, s, u, p):
+            self.d[(s, u)] = p
+
+        def delete_password(self, s, u):
+            self.d.pop((s, u), None)
+
+    old = keyring.get_keyring()
+    keyring.set_keyring(Mem())
+    try:
+        monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+        warnings = []
+        monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a[2]))
+        w = MainWindow()
+        monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("bad key with spaces", True))
+        assert not w.ask_key() and warnings == ["That doesn't look like an API key"]
+        monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("abc123", True))
+        assert w.ask_key()
+        from steamart import secrets
+        assert secrets.get_key() == "abc123"
+    finally:
+        keyring.set_keyring(old)

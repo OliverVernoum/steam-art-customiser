@@ -1,14 +1,24 @@
 """Main window: account picker, search box and a grid of game capsules."""
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QSize, QSortFilterProxyModel, Qt, Signal
-from PySide6.QtGui import QColor, QPixmap, QPixmapCache
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QLabel, QLineEdit, QListView,
-                               QMainWindow, QToolBar, QWidget)
+from pathlib import Path
 
+import httpx
+from PySide6.QtCore import (QAbstractListModel, QModelIndex, QSize, QSortFilterProxyModel,
+                            QStandardPaths, Qt, Signal)
+from PySide6.QtGui import QAction, QColor, QPixmap, QPixmapCache
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QInputDialog, QLabel, QLineEdit,
+                               QListView, QMainWindow, QMessageBox, QToolBar)
+
+from .. import secrets, sgdb
 from ..artnames import Art, existing, steam_default
+from ..backup import BackupStore
+from ..steam import process
 from ..steam.library import installed_games
 from ..steam.paths import find_steam, list_accounts
+from ..steam.shortcuts import read_shortcuts
 
 ICON = QSize(120, 180)
+GRID = QSize(150, 250)  # tall enough for the icon plus two lines of name
+KEY_HINT = "Get a key at steamgriddb.com → Preferences → API"
 NOT_FOUND = "Steam not found. Install Steam or set STEAMART_STEAM_PATH."
 
 
@@ -50,6 +60,8 @@ class GameModel(QAbstractListModel):
             return self.games[index.row()].name
         if role == Qt.DecorationRole:
             return self._pixmap(index.row())
+        if role == Qt.ToolTipRole and self.games[index.row()].kind == "shortcut":
+            return "Non-Steam shortcut"
         if role == Qt.UserRole:
             return self.games[index.row()]
         return None
@@ -60,20 +72,26 @@ class GameFilter(QSortFilterProxyModel):
         super().__init__()
         self.text = ""
         self.missing_only = False
+        self.kind = "all"  # "all", "steam" or "shortcut"
 
-    def set_filters(self, text: str, missing_only: bool):
+    def set_filters(self, text: str, missing_only: bool, kind: str = "all"):
         begin = getattr(self, "beginFilterChange", None)
         if begin:  # Qt 6.9+
             begin()
-            self.text, self.missing_only = text.strip().lower(), missing_only
+            self.text, self.missing_only, self.kind = text.strip().lower(), missing_only, kind
             self.endFilterChange()
         else:
-            self.text, self.missing_only = text.strip().lower(), missing_only
+            self.text, self.missing_only, self.kind = text.strip().lower(), missing_only, kind
             self.invalidateFilter()
 
     def filterAcceptsRow(self, row, parent):
         model = self.sourceModel()
-        if self.text and self.text not in model.games[row].name.lower():
+        game = model.games[row]
+        if self.text and self.text not in game.name.lower():
+            return False
+        if self.kind == "steam" and game.kind == "shortcut":
+            return False
+        if self.kind == "shortcut" and game.kind != "shortcut":
             return False
         return not (self.missing_only and model.has_custom(row))
 
@@ -94,11 +112,22 @@ class MainWindow(QMainWindow):
         self.search.setAccessibleName("Search games")
         self.missing = QCheckBox("Missing capsule art only")
         self.missing.setAccessibleName("Missing capsule art only")
+        self.kind_box = QComboBox()
+        self.kind_box.setAccessibleName("Show")
+        for label, kind in (("All", "all"), ("Steam", "steam"), ("Non-Steam", "shortcut")):
+            self.kind_box.addItem(label, kind)
         self.count = QLabel()
         self.count.setAccessibleName("Game count")
         bar = QToolBar()
-        for w in (self.account_box, self.search, self.missing, self.count):
+        for w in (self.account_box, self.search, self.missing, self.kind_box, self.count):
             bar.addWidget(w)
+        key_action = QAction("API key…", self, triggered=self.ask_key)
+        key_action.setToolTip(KEY_HINT)
+        restart_action = QAction("Restart Steam", self, triggered=self.restart_steam)
+        bar.addAction(key_action)
+        bar.addAction(restart_action)
+        self.client = self.http = None  # built on first use
+        self.stores = {}
         self.addToolBar(bar)
 
         self.model = GameModel()
@@ -109,7 +138,7 @@ class MainWindow(QMainWindow):
         self.view.setViewMode(QListView.IconMode)
         self.view.setResizeMode(QListView.Adjust)
         self.view.setIconSize(ICON)
-        self.view.setGridSize(QSize(150, 230))
+        self.view.setGridSize(GRID)
         self.view.setWordWrap(True)
         self.view.setUniformItemSizes(True)
         self.view.setLayoutMode(QListView.Batched)
@@ -129,13 +158,15 @@ class MainWindow(QMainWindow):
         self.account_box.currentIndexChanged.connect(self.reload)
         self.search.textChanged.connect(self._refilter)
         self.missing.toggled.connect(self._refilter)
+        self.kind_box.currentIndexChanged.connect(self._refilter)
+        self.game_activated.connect(self.open_browser)
         self.reload()
 
     def current_account(self):
         return self.account_box.currentData()
 
     def _refilter(self):
-        self.proxy.set_filters(self.search.text(), self.missing.isChecked())
+        self.proxy.set_filters(self.search.text(), self.missing.isChecked(), self.kind_box.currentData())
         self.count.setText(f"{self.proxy.rowCount()} games")
 
     def reload(self):
@@ -144,7 +175,63 @@ class MainWindow(QMainWindow):
             return
         self.model.beginResetModel()
         self.model.steam, self.model.grid = self.steam, acct.grid_dir
-        self.model.games = installed_games(self.steam)
+        self.model.games = sorted(installed_games(self.steam) + read_shortcuts(acct.path),
+                                  key=lambda g: g.name.lower())
+        self.model.refresh_custom()
+        self.model.endResetModel()
+        self._refilter()
+
+    def ask_key(self) -> bool:
+        """Ask for the SteamGridDB key and save it in the OS keychain only. True if saved."""
+        text, ok = QInputDialog.getText(self, "SteamGridDB API key", KEY_HINT, QLineEdit.Password)
+        if not ok:
+            return False
+        try:
+            secrets.set_key(text)
+        except ValueError:
+            QMessageBox.warning(self, "API key", "That doesn't look like an API key")
+            return False
+        except secrets.KeychainUnavailable:
+            QMessageBox.warning(self, "API key", "No OS keychain available, so the key can't be saved securely.")
+            return False
+        self.client = None  # rebuilt with the new key
+        return True
+
+    def restart_steam(self):
+        question = "Restart Steam now? Unsaved Steam state such as downloads will pause."
+        if QMessageBox.question(self, "Restart Steam", question) != QMessageBox.Yes:
+            return
+        if not process.restart_steam():
+            QMessageBox.warning(self, "Restart Steam", "Steam did not shut down in time.")
+
+    def _client(self):
+        if self.client is None:
+            key = secrets.get_key()
+            if key is None and self.ask_key():
+                key = secrets.get_key()
+            if key is None:
+                return None
+            cache = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
+            self.client = sgdb.Client(key, Path(cache) / "cache")
+            self.http = self.http or httpx.Client(timeout=30)
+        return self.client
+
+    def open_browser(self, game):
+        from .art_browser import ArtBrowser  # lazy: keeps this window usable on its own
+
+        client = self._client()
+        if client is None:
+            return
+        acct = self.current_account()
+        appdata = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
+        store = self.stores.setdefault(acct.id3, BackupStore(appdata / "backups" / acct.id3))
+        dialog = ArtBrowser(game, acct.grid_dir, client, self.http, store, process.steam_running, self)
+        dialog.applied.connect(self.refresh_art)
+        dialog.exec()
+
+    def refresh_art(self):
+        QPixmapCache.clear()
+        self.model.beginResetModel()
         self.model.refresh_custom()
         self.model.endResetModel()
         self._refilter()

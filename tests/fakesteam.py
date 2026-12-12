@@ -1,5 +1,6 @@
 """Builds a fake Steam install in a temp folder for tests."""
 import base64
+import struct
 from pathlib import Path
 
 PNG_1X1 = base64.b64decode(
@@ -9,6 +10,16 @@ PNG_1X1 = base64.b64decode(
 
 def _acf(appid: int, name: str) -> str:
     return f'"AppState"\n{{\n\t"appid"\t"{appid}"\n\t"name"\t"{name}"\n}}\n'
+
+
+def _shortcuts_vdf() -> bytes:
+    def s(k, v):
+        return b"\x01" + k + b"\0" + v + b"\0"
+
+    first = b"\x02appid\0" + struct.pack("<i", -1293947931) + s(b"appname", b"My Emu Game")
+    second = s(b"appname", b"Retro Thing") + s(b"exe", b'"C:\\Emu\\emu.exe"')
+    entries = b"\x00" + b"0\0" + first + b"\x08" + b"\x00" + b"1\0" + second + b"\x08"
+    return b"\x00shortcuts\0" + entries + b"\x08\x08"
 
 
 def make_fake_steam(root: Path) -> Path:
@@ -38,6 +49,7 @@ def make_fake_steam(root: Path) -> Path:
     grid = steam / "userdata" / "22202" / "config" / "grid"
     grid.mkdir(parents=True)
     (grid / "620p.png").write_bytes(PNG_1X1)
+    (grid.parent / "shortcuts.vdf").write_bytes(_shortcuts_vdf())
     (steam / "userdata" / "0").mkdir()
     (steam / "userdata" / "notanumber").mkdir()
     cache = steam / "appcache" / "librarycache"
