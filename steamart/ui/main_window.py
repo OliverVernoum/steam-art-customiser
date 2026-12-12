@@ -1,7 +1,6 @@
 """Main window: account picker, search box and a grid of game capsules."""
 import os
 import subprocess
-import time
 from pathlib import Path
 
 import httpx
@@ -606,15 +605,9 @@ class MainWindow(QMainWindow):
             self.reload()  # shows or drops owned games right away
 
     def check_updates(self, manual=False):
-        """Ask GitHub for a newer release in the background. Automatic checks run at most once a day."""
-        settings = QSettings()
-        if not manual:
-            if os.environ.get("STEAMART_NO_UPDATE_CHECK"):
-                return
-            last = float(settings.value("updates/last_check", 0) or 0)
-            if time.time() - last < 24 * 3600:
-                return
-        settings.setValue("updates/last_check", time.time())
+        """Ask GitHub for a newer release in the background (every start; one small request)."""
+        if not manual and os.environ.get("STEAMART_NO_UPDATE_CHECK"):
+            return
         self.http = self.http or httpx.Client(timeout=30)
         self.pool.start(_UpdateTask(self.update_signals, manual, updates.check, self.http))
 
@@ -662,6 +655,8 @@ class MainWindow(QMainWindow):
             self.update_progress.close()
         if manual:
             self._warn("Updates", message)
+        else:
+            self.statusBar().showMessage(message, 15000)  # automatic checks must not fail silently
 
     def restart_steam(self):
         question = "Restart Steam now? Unsaved Steam state such as downloads will pause."

@@ -81,6 +81,30 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ needs.check.outputs.version }}" packaging\windows-installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Self-test the installed Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem dist\*-Windows-Setup.exe | Select-Object -First 1).FullName
+          Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\Steam Art Customiser\SteamArtCustomiser.exe"
+          $out = "$env:RUNNER_TEMP\selftest.json"
+          Start-Process $exe -ArgumentList '--self-test', $out -Wait
+          Get-Content $out
+          $r = Get-Content $out | ConvertFrom-Json
+          # The in-app updater only offers "Update now" when it recognises an installed copy.
+          if ($r.update_check -ne 'ok' -or -not $r.frozen -or -not $r.installed_windows_copy) { exit 1 }
+
+      - name: Self-test the built app
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          app=dist/SteamArtCustomiser/SteamArtCustomiser
+          [ "$RUNNER_OS" = macOS ] && app=dist/SteamArtCustomiser.app/Contents/MacOS/SteamArtCustomiser
+          "$app" --self-test "$RUNNER_TEMP/selftest.json" || true
+          cat "$RUNNER_TEMP/selftest.json"
+          python -c "import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r['update_check']=='ok' and r['frozen'] else 1)" "$RUNNER_TEMP/selftest.json"
+
       - name: Attach to the hand-made release
         if: github.event_name == 'release'
         shell: bash

@@ -138,7 +138,7 @@ def test_settings_opens_dialog_and_resets_client(app, tmp_path, monkeypatch):
     assert seen["steamid64"] == 22202 + STEAMID64_BASE and seen["cache_dir"] == tmp_path / "appdata" / "cache"
 
 
-def test_update_check_once_a_day_and_opt_out(app, tmp_path, monkeypatch):
+def test_update_check_every_start_and_opt_out(app, tmp_path, monkeypatch):
     monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
     w = MainWindow()
     started = []
@@ -146,12 +146,18 @@ def test_update_check_once_a_day_and_opt_out(app, tmp_path, monkeypatch):
     monkeypatch.setenv("STEAMART_NO_UPDATE_CHECK", "1")
     w.check_updates()
     assert started == []
+    w.check_updates(manual=True)  # the menu item always checks
     monkeypatch.delenv("STEAMART_NO_UPDATE_CHECK")
     w.check_updates()
-    w.check_updates()  # same day: skipped
-    assert len(started) == 1
-    w.check_updates(manual=True)  # the menu item always checks
-    assert len(started) == 2
+    w.check_updates()  # no once-a-day limit: a release made since the last start must show up
+    assert len(started) == 3
+
+
+def test_auto_update_failure_shows_in_status_bar(app, tmp_path, monkeypatch):
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    w = MainWindow()
+    w._update_failed(False, "Couldn't check for updates (no connection to GitHub?).")
+    assert "Couldn't check for updates" in w.statusBar().currentMessage()
 
 
 def test_update_prompt_download_skip_and_latest(app, tmp_path, monkeypatch):
