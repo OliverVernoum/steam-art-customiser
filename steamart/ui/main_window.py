@@ -2,8 +2,8 @@
 from pathlib import Path
 
 import httpx
-from PySide6.QtCore import (QAbstractListModel, QModelIndex, QSize, QSortFilterProxyModel,
-                            QStandardPaths, Qt, Signal)
+from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRunnable, QSize,
+                            QSortFilterProxyModel, QStandardPaths, Qt, QThreadPool, Signal)
 from PySide6.QtGui import QAction, QColor, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QInputDialog, QLabel, QLineEdit,
                                QListView, QMainWindow, QMessageBox, QToolBar)
@@ -13,13 +13,37 @@ from ..artnames import Art, existing, steam_default
 from ..backup import BackupStore
 from ..steam import process
 from ..steam.library import installed_games
-from ..steam.paths import find_steam, list_accounts
+from ..steam import webapi
+from ..steam.paths import STEAMID64_BASE, find_steam, list_accounts
 from ..steam.shortcuts import read_shortcuts
 
 ICON = QSize(120, 180)
 GRID = QSize(150, 250)  # tall enough for the icon plus two lines of name
 KEY_HINT = "Get a key at steamgriddb.com → Preferences → API"
+WEB_KEY_HINT = ("Optional: lets the app list games you own but haven't installed. "
+                "Get yours at steamcommunity.com/dev/apikey")
 NOT_FOUND = "Steam not found. Install Steam or set STEAMART_STEAM_PATH."
+
+
+class _OwnedSignals(QObject):
+    done = Signal(object, object)  # token, games
+    failed = Signal(object, object)  # token, exception
+
+
+class _OwnedTask(QRunnable):
+    """Fetch owned games off the UI thread; the signals object lives on the window."""
+
+    def __init__(self, signals, token, key, steamid64, http):
+        super().__init__()
+        self.signals, self.token, self.args = signals, token, (key, steamid64, http)
+
+    def run(self):
+        try:
+            games = webapi.owned_games(*self.args)
+        except Exception as exc:  # shown in the status bar, never raised in a thread
+            self.signals.failed.emit(self.token, exc)
+        else:
+            self.signals.done.emit(self.token, games)
 
 
 class GameModel(QAbstractListModel):
@@ -60,8 +84,11 @@ class GameModel(QAbstractListModel):
             return self.games[index.row()].name
         if role == Qt.DecorationRole:
             return self._pixmap(index.row())
-        if role == Qt.ToolTipRole and self.games[index.row()].kind == "shortcut":
+        game = self.games[index.row()]
+        if role == Qt.ToolTipRole and game.kind == "shortcut":
             return "Non-Steam shortcut"
+        if role == Qt.ToolTipRole and not game.installed:
+            return "Owned, not installed"
         if role == Qt.UserRole:
             return self.games[index.row()]
         return None
@@ -72,7 +99,7 @@ class GameFilter(QSortFilterProxyModel):
         super().__init__()
         self.text = ""
         self.missing_only = False
-        self.kind = "all"  # "all", "steam" or "shortcut"
+        self.kind = "all"  # "all", "steam" (installed), "owned" (not installed) or "shortcut"
 
     def set_filters(self, text: str, missing_only: bool, kind: str = "all"):
         begin = getattr(self, "beginFilterChange", None)
@@ -89,7 +116,9 @@ class GameFilter(QSortFilterProxyModel):
         game = model.games[row]
         if self.text and self.text not in game.name.lower():
             return False
-        if self.kind == "steam" and game.kind == "shortcut":
+        if self.kind == "steam" and (game.kind == "shortcut" or not game.installed):
+            return False
+        if self.kind == "owned" and (game.kind == "shortcut" or game.installed):
             return False
         if self.kind == "shortcut" and game.kind != "shortcut":
             return False
@@ -114,7 +143,8 @@ class MainWindow(QMainWindow):
         self.missing.setAccessibleName("Missing capsule art only")
         self.kind_box = QComboBox()
         self.kind_box.setAccessibleName("Show")
-        for label, kind in (("All", "all"), ("Steam", "steam"), ("Non-Steam", "shortcut")):
+        for label, kind in (("All", "all"), ("Steam", "steam"), ("Not installed", "owned"),
+                            ("Non-Steam", "shortcut")):
             self.kind_box.addItem(label, kind)
         self.count = QLabel()
         self.count.setAccessibleName("Game count")
@@ -123,11 +153,21 @@ class MainWindow(QMainWindow):
             bar.addWidget(w)
         key_action = QAction("API key…", self, triggered=self.ask_key)
         key_action.setToolTip(KEY_HINT)
+        web_action = QAction("Steam Web API key…", self, triggered=self.ask_web_key)
+        web_action.setToolTip(WEB_KEY_HINT)
+        bulk_action = QAction("Bulk apply…", self, triggered=self.open_bulk)
         restart_action = QAction("Restart Steam", self, triggered=self.restart_steam)
         bar.addAction(key_action)
+        bar.addAction(web_action)
+        bar.addAction(bulk_action)
         bar.addAction(restart_action)
         self.client = self.http = None  # built on first use
         self.stores = {}
+        self.pool = QThreadPool.globalInstance()
+        self.owned_token = 0  # bumped on every reload so stale results are ignored
+        self.owned_signals = _OwnedSignals()
+        self.owned_signals.done.connect(self._owned_done)
+        self.owned_signals.failed.connect(self._owned_failed)
         self.addToolBar(bar)
 
         self.model = GameModel()
@@ -180,6 +220,51 @@ class MainWindow(QMainWindow):
         self.model.refresh_custom()
         self.model.endResetModel()
         self._refilter()
+        self._fetch_owned(acct)
+
+    def _fetch_owned(self, acct):
+        """If the user saved a Web API key, list owned games in the background."""
+        self.owned_token += 1
+        key = secrets.get_key(name="steamwebapi")
+        if key:
+            self.http = self.http or httpx.Client(timeout=30)
+            steamid64 = int(acct.id3) + STEAMID64_BASE
+            self.pool.start(_OwnedTask(self.owned_signals, (self.owned_token, acct.id3), key, steamid64, self.http))
+
+    def _owned_done(self, token, owned):
+        if token != (self.owned_token, getattr(self.current_account(), "id3", None)):
+            return  # the user switched account since this was requested
+        have = {g.appid for g in self.model.games}
+        extra = [g for g in owned if g.appid not in have]
+        self.model.beginResetModel()
+        self.model.games = sorted(self.model.games + extra, key=lambda g: g.name.lower())
+        self.model.refresh_custom()
+        self.model.endResetModel()
+        self._refilter()
+
+    def _owned_failed(self, token, exc):
+        if token == (self.owned_token, getattr(self.current_account(), "id3", None)):
+            self.statusBar().showMessage(str(exc) if isinstance(exc, webapi.WebAPIError)
+                                         else "Couldn't list owned games.", 10000)
+
+    def ask_web_key(self) -> bool:
+        """Ask for the optional Steam Web API key (keychain only). Empty input removes it."""
+        text, ok = QInputDialog.getText(self, "Steam Web API key", WEB_KEY_HINT, QLineEdit.Password)
+        if not ok:
+            return False
+        try:
+            if text.strip():
+                secrets.set_key(text, name="steamwebapi")
+            else:
+                secrets.delete_key(name="steamwebapi")
+        except ValueError:
+            QMessageBox.warning(self, "Web API key", "That doesn't look like an API key")
+            return False
+        except secrets.KeychainUnavailable:
+            QMessageBox.warning(self, "Web API key", "No OS keychain available, so the key can't be saved securely.")
+            return False
+        self.reload()  # shows or drops owned games right away
+        return True
 
     def ask_key(self) -> bool:
         """Ask for the SteamGridDB key and save it in the OS keychain only. True if saved."""
@@ -216,16 +301,34 @@ class MainWindow(QMainWindow):
             self.http = self.http or httpx.Client(timeout=30)
         return self.client
 
+    def _art_setup(self):
+        """What both art dialogs need: (client, backup store), or None if there's no SteamGridDB key."""
+        client = self._client()
+        if client is None:
+            return None
+        acct = self.current_account()
+        appdata = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
+        return client, self.stores.setdefault(acct.id3, BackupStore(appdata / "backups" / acct.id3))
+
     def open_browser(self, game):
         from .art_browser import ArtBrowser  # lazy: keeps this window usable on its own
 
-        client = self._client()
-        if client is None:
+        setup = self._art_setup()
+        if setup is None:
             return
-        acct = self.current_account()
-        appdata = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
-        store = self.stores.setdefault(acct.id3, BackupStore(appdata / "backups" / acct.id3))
-        dialog = ArtBrowser(game, acct.grid_dir, client, self.http, store, process.steam_running, self)
+        dialog = ArtBrowser(game, self.current_account().grid_dir, setup[0], self.http, setup[1],
+                            process.steam_running, self)
+        dialog.applied.connect(self.refresh_art)
+        dialog.exec()
+
+    def open_bulk(self):
+        from .bulk_dialog import BulkDialog  # lazy: separate module, only needed here
+
+        setup = self._art_setup()
+        if setup is None:
+            return
+        dialog = BulkDialog(list(self.model.games), self.current_account().grid_dir, setup[0], self.http,
+                            setup[1], process.steam_running, self)
         dialog.applied.connect(self.refresh_art)
         dialog.exec()
 

@@ -46,9 +46,9 @@ def test_shortcuts_and_kind_filter(app, tmp_path, monkeypatch):
     assert "My Emu Game" in names and "Retro Thing" in names
     idx = w.proxy.index(names.index("Retro Thing"), 0)
     assert idx.data(Qt.ToolTipRole) == "Non-Steam shortcut"
-    w.kind_box.setCurrentIndex(2)
+    w.kind_box.setCurrentIndex(w.kind_box.findData("shortcut"))
     assert w.proxy.rowCount() == 2
-    w.kind_box.setCurrentIndex(1)
+    w.kind_box.setCurrentIndex(w.kind_box.findData("steam"))
     assert w.proxy.rowCount() == 3
 
 
@@ -94,3 +94,116 @@ def test_api_key_dialog(app, tmp_path, monkeypatch):
         assert secrets.get_key() == "abc123"
     finally:
         keyring.set_keyring(old)
+
+
+@pytest.fixture
+def mem_keyring():
+    import keyring
+    from keyring.backend import KeyringBackend
+
+    class Mem(KeyringBackend):
+        priority = 1
+
+        def __init__(self):
+            self.d = {}
+
+        def get_password(self, s, u):
+            return self.d.get((s, u))
+
+        def set_password(self, s, u, p):
+            self.d[(s, u)] = p
+
+        def delete_password(self, s, u):
+            self.d.pop((s, u), None)
+
+    old = keyring.get_keyring()
+    keyring.set_keyring(Mem())
+    yield
+    keyring.set_keyring(old)
+
+
+def _settle(app):
+    from PySide6.QtCore import QThreadPool
+    QThreadPool.globalInstance().waitForDone()
+    app.processEvents()
+
+
+def test_web_key_dialog_saves_and_deletes(app, tmp_path, monkeypatch, mem_keyring):
+    from steamart import secrets
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    monkeypatch.setattr("steamart.steam.webapi.owned_games", lambda *a: [])
+    w = MainWindow()
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("webkey1", True))
+    assert w.ask_web_key() and secrets.get_key(name="steamwebapi") == "webkey1"
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("", True))
+    assert w.ask_web_key() and secrets.get_key(name="steamwebapi") is None
+    _settle(app)
+
+
+def test_owned_games_merge_and_filter(app, tmp_path, monkeypatch, mem_keyring):
+    from steamart import secrets
+    from steamart.steam.library import Game
+    from steamart.steam.paths import STEAMID64_BASE
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    secrets.set_key("webkey1", name="steamwebapi")
+    calls = []
+
+    def fake_owned(key, steamid64, http):
+        calls.append((key, steamid64))
+        return [Game(999001, "Zzz Uninstalled"), Game(620, "Portal 2 dupe")]
+
+    monkeypatch.setattr("steamart.steam.webapi.owned_games", fake_owned)
+    w = MainWindow()
+    _settle(app)
+    assert calls == [("webkey1", STEAMID64_BASE + 22202)]
+    assert w.proxy.rowCount() == 6  # 5 + the one new game; appid 620 already present
+    w.kind_box.setCurrentIndex(w.kind_box.findData("owned"))
+    assert [w.proxy.index(i, 0).data() for i in range(w.proxy.rowCount())] == ["Zzz Uninstalled"]
+    assert w.proxy.index(0, 0).data(Qt.ToolTipRole) == "Owned, not installed"
+    w.kind_box.setCurrentIndex(w.kind_box.findData("steam"))
+    assert w.proxy.rowCount() == 3  # installed Steam games only
+
+
+def test_owned_games_error_goes_to_status_bar(app, tmp_path, monkeypatch, mem_keyring):
+    from steamart import secrets
+    from steamart.steam import webapi
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    secrets.set_key("webkey1", name="steamwebapi")
+
+    def private(*a):
+        raise webapi.PrivateProfileError(webapi.PRIVATE)
+
+    monkeypatch.setattr("steamart.steam.webapi.owned_games", private)
+    w = MainWindow()
+    _settle(app)
+    assert "private" in w.statusBar().currentMessage()
+    assert w.proxy.rowCount() == 5
+
+
+def test_bulk_action_builds_dialog(app, tmp_path, monkeypatch, mem_keyring):
+    import sys
+    import types
+    from PySide6.QtCore import QObject, Signal
+    from steamart import secrets
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    secrets.set_key("sgdbkey", name="steamgriddb")
+    seen = []
+
+    class FakeBulk(QObject):
+        applied = Signal()
+
+        def __init__(self, *args):
+            super().__init__()
+            seen.append(args)
+
+        def exec(self):
+            self.applied.emit()
+
+    monkeypatch.setitem(sys.modules, "steamart.ui.bulk_dialog", types.SimpleNamespace(BulkDialog=FakeBulk))
+    w = MainWindow()
+    w.search.setText("portal")  # the dialog must still get every game, not the filtered view
+    w.open_bulk()
+    games, grid, client, http, store, running, parent = seen[0]
+    assert len(games) == 5 and grid == w.current_account().grid_dir
+    assert client is w.client and http is w.http and parent is w
+    assert callable(running) and store is w.stores["22202"]
