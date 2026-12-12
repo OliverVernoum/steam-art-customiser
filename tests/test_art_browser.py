@@ -1,11 +1,12 @@
 """ArtBrowser dialog (offscreen) with a fake SteamGridDB."""
 import os
+import threading
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import httpx
 import pytest
-from PySide6.QtCore import QThreadPool
+from PySide6.QtCore import QRunnable, QThreadPool
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from steamart import sgdb
@@ -18,9 +19,11 @@ CDN = "https://cdn2.steamgriddb.com"
 app = QApplication.instance() or QApplication([])
 
 
-def settle():
+def settle(dlg=None):
     for _ in range(5):
         QThreadPool.globalInstance().waitForDone()
+        if dlg:
+            dlg.thumb_pool.waitForDone()
         app.processEvents()
 
 
@@ -46,7 +49,7 @@ def make(tmp_path, game, handler=None, running=False):
     grid = tmp_path / "grid"
     store = BackupStore(tmp_path / "backups")
     dlg = ArtBrowser(game, grid, client, httpx.Client(transport=transport), store, lambda: running)
-    settle()
+    settle(dlg)
     return dlg, grid, store, seen
 
 
@@ -101,3 +104,41 @@ def test_no_results_message(tmp_path):
     dlg, *_ = make(tmp_path, Game(620, "Portal 2"), lambda r: httpx.Response(200, json={"success": True, "data": []})
                    if r.url.path.startswith("/api/v2/grids/") else None)
     assert dlg.status.text() == "No artwork matches these filters."
+
+
+def test_thumbnails_load_in_parallel(tmp_path):
+    # Each thumb request waits for the other: only passes if both run at the same time.
+    both = threading.Barrier(2, timeout=5)
+
+    def h(r):
+        if r.url.path.startswith("/t/"):
+            both.wait()
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), h)
+    assert not both.broken
+    assert all(not dlg.results.item(i).icon().isNull() for i in range(2))
+    assert dlg.thumb_pool.maxThreadCount() == 6
+
+
+class _Blocker(QRunnable):
+    def __init__(self, event):
+        super().__init__()
+        self.event = event
+
+    def run(self):
+        self.event.wait(5)
+
+
+def test_page_change_drops_old_thumbnails(tmp_path):
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"))
+    fetched = []
+    dlg.client.thumbnail = lambda url: fetched.append(url) or PNG_1X1
+    release = threading.Event()
+    dlg.thumb_pool.setMaxThreadCount(1)
+    blocker = _Blocker(release)
+    dlg.thumb_pool.start(blocker)  # occupy the only thread
+    dlg._show_assets(dlg.art, [{"id": i, "thumb": f"{CDN}/t/{i}.png"} for i in (1, 2, 3)])
+    dlg._load()  # new page request: queued old thumbnails must be cleared
+    release.set()
+    settle(dlg)
+    assert not any(u.endswith(("/t/3.png",)) for u in fetched)  # old page's third thumb never ran
+    assert len(fetched) == 2  # only the new page's thumbnails

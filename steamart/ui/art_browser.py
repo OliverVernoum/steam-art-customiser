@@ -118,6 +118,9 @@ class ArtBrowser(QDialog):
         self.game, self.grid, self.client, self.http = game, grid, client, http
         self.store, self.steam_running = store, steam_running
         self.pool = QThreadPool.globalInstance()
+        # Own pool for thumbnails so ~50 downloads never queue ahead of search/assets/apply tasks.
+        self.thumb_pool = QThreadPool()
+        self.thumb_pool.setMaxThreadCount(6)
         self.page = 0
         self._token = 0  # bumped on every load; results from older loads are ignored
         self._pix: dict[int, QPixmap] = {}
@@ -215,11 +218,11 @@ class ArtBrowser(QDialog):
         layout.addLayout(buttons)
 
     # --- threading ---
-    def _run(self, fn, token, kind, current=lambda: True):
+    def _run(self, fn, token, kind, current=lambda: True, pool=None):
         task = _Task(fn, token, kind, current)
         task.signals.done.connect(self._on_done)
         task.signals.failed.connect(self._on_failed)
-        self.pool.start(task)
+        (pool or self.pool).start(task)
 
     def _status(self, text):
         self.status.setText(text)
@@ -236,6 +239,7 @@ class ArtBrowser(QDialog):
             return  # still waiting for the search
         self._token += 1
         token = self._token
+        self.thumb_pool.clear()  # drop queued thumbnails of the old page
         index = self.tabs.currentIndex()
         art = TABS[index][1]
         query = self.filters[index].query()
@@ -297,7 +301,8 @@ class ArtBrowser(QDialog):
             item.setData(Qt.UserRole, asset)
             self.results.addItem(item)
             fn = lambda a=asset: (a["id"], self.client.thumbnail(a["thumb"]))  # noqa: E731
-            self._run(fn, self._token, "thumb", lambda t=self._token: t == self._token)
+            self._run(fn, self._token, "thumb", lambda t=self._token: t == self._token,
+                      self.thumb_pool)  # list order = visible order, and the pool starts tasks FIFO
 
     def _set_thumb(self, asset_id, data):
         pix = QPixmap()

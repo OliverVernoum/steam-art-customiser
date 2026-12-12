@@ -121,7 +121,7 @@ Before the app changes a file it copies the original away (`steamart/backup.py`)
 - **Manifest:** for each game and art type it records `originals` (files that were there before us) and `written` (files we created).
 - **First-original rule:** only the first backup of a slot is kept as the "original". Applying again does not overwrite it, so reverting always returns to your true original.
 - **Extra copies:** if you hand-add a file to a slot we already track, it is saved to an `extra/` folder before we delete it.
-- **Revert:** per game (the **Revert this game** button) deletes the files the app wrote and restores the originals. `BackupStore.revert_all` reverts every game; there is no button for it yet.
+- **Revert:** per game (the **Revert this game** button) deletes the files the app wrote and restores the originals. **Revert all** in the toolbar restores every game for the current account after a confirmation. It works without an API key, because reverting only touches local files.
 
 ## Module guide
 
@@ -130,7 +130,7 @@ Before the app changes a file it copies the original away (`steamart/backup.py`)
 | `__main__.py` | Starts Qt and shows the main window (`python -m steamart`). |
 | `artnames.py` | The one place that turns (appid, art type) into a grid file name, finds existing custom art, and locates Steam's own cached art for thumbnails. Keeping it in one place means every other module builds file names the same safe way. |
 | `secrets.py` | Saves, reads and deletes API keys in the OS keychain via `keyring`, and checks a key looks sane before saving. |
-| `sgdb.py` | The SteamGridDB API client: rate limited (0.5 s between requests), retrying, caches responses and thumbnails on disk, and rejects unexpected data. |
+| `sgdb.py` | The SteamGridDB API client. API calls are paced at 0.5 s apart. Thumbnails come from the image CDN, so they skip that pacing and download at most 6 at a time instead (about 0.5 s for a page of 50 in a mock test). It retries with back-off, caches responses and thumbnails on disk, and rejects unexpected data. |
 | `apply.py` | Downloads an image safely and writes it into `config/grid/`, backing up first. Detects the image type, writes atomically (temp file then rename), removes stale files of other extensions for the same slot. |
 | `backup.py` | Backup store and revert, with a manifest that is validated on every read. |
 | `bulk.py` | Bulk apply logic: `missing()` finds jobs, `plan()` is the dry run, `run()` applies them. Takes `cancelled` and `progress` callbacks so the UI can show a bar and Cancel button. |
@@ -139,7 +139,7 @@ Before the app changes a file it copies the original away (`steamart/backup.py`)
 | `steam/library.py` | Lists installed games from library folders and `appmanifest_*.acf` files, and defines the `Game` record. |
 | `steam/shortcuts.py` | Reads non-Steam shortcuts and works out their app ids. |
 | `steam/process.py` | Detects whether Steam is running, and shuts it down/starts it via `steam://` URLs. |
-| `steam/webapi.py` | Fetches your owned games from the Steam Web API with your own key (optional) so uninstalled games show up. Keeps the key out of errors and logs. |
+| `steam/webapi.py` | Fetches your owned games from the Steam Web API with your own key (optional) so uninstalled games show up. Keeps the key out of errors and logs. The list is cached on disk for 6 hours (never the key itself), used again when you're offline, and refetched with **Refresh owned games**. |
 | `ui/main_window.py` | Main window: account picker, search and filters, game grid, toolbar actions (API keys, Bulk apply, Restart Steam). Fetches owned games in the background. |
 | `ui/art_browser.py` | Per-game art browser dialog. Network calls run in worker threads so the window never freezes. |
 | `ui/bulk_dialog.py` | The bulk apply window: options, Preview, Apply, progress bar, Cancel and a results table. Work runs in a worker thread. |
@@ -169,7 +169,6 @@ This is honest about what has **not** been verified:
 - Steam may ignore custom **icon** art for Steam (non-shortcut) games.
 - Steam's `appcache/librarycache` layout has changed between versions, so thumbnails of games with no custom art may be missing (`artnames.steam_default`).
 - SteamGridDB's result sort order and rate limits are undocumented. The app waits 0.5 s between requests and retries with back-off.
-- Thumbnails share that 0.5 s limit, so a page of 50 can take around 25 s to fill.
 - Animated art is not supported (animated results can be listed but only PNG/JPEG is applied).
 - Release-year format in the shortcut match list is unverified (the app assumes a Unix timestamp).
 - Bulk apply and the owned-games list need a real SteamGridDB / Steam account to verify. Web API reply size is capped at 10 MB.

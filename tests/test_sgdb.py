@@ -1,3 +1,7 @@
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import httpx
 import pytest
 
@@ -151,3 +155,53 @@ def test_thumbnail_rejects(tmp_path, content, ctype):
 
 def test_asset_page():
     assert sgdb.asset_page(Art.HERO, 4) == "https://www.steamgriddb.com/hero/4"
+
+
+def png_handler(req):
+    return httpx.Response(200, content=PNG, headers={"Content-Type": "image/png"})
+
+
+def test_thumbnails_skip_api_pacing(tmp_path):
+    c = make(png_handler, tmp_path)
+    c._min_interval = 0.5
+    c._now = lambda: 100.0  # frozen clock: any paced call after the first must sleep
+    for i in range(5):
+        c.thumbnail(f"https://cdn2.steamgriddb.com/t{i}.png")
+    assert c.sleeps == []
+
+
+def test_api_calls_still_paced(tmp_path):
+    c = make(lambda r: ok([]), tmp_path)
+    c._min_interval = 0.5
+    c._now = lambda: 100.0
+    c.search("a")
+    c.search("b")
+    assert c.sleeps == [0.5]
+
+
+def test_thumbnail_concurrency_capped(tmp_path):
+    lock = threading.Lock()
+    state = {"now": 0, "max": 0}
+
+    def h(req):
+        with lock:
+            state["now"] += 1
+            state["max"] = max(state["max"], state["now"])
+        time.sleep(0.01)  # real delay so overlapping requests actually overlap
+        with lock:
+            state["now"] -= 1
+        return png_handler(req)
+    c = make(h, tmp_path, max_thumb_downloads=3)
+    with ThreadPoolExecutor(12) as ex:
+        list(ex.map(lambda i: c.thumbnail(f"https://cdn2.steamgriddb.com/t{i}.png"), range(12)))
+    assert 1 < state["max"] <= 3
+
+
+def test_thumbnail_cache_hit_skips_network(tmp_path):
+    calls = []
+    c = make(lambda r: calls.append(1) or png_handler(r), tmp_path)
+    url = GOOD["thumb"]
+    c.thumbnail(url)
+    for _ in range(6):  # all slots held: a cache hit must not need one
+        c._thumb_slots.acquire()
+    assert c.thumbnail(url) == PNG and len(calls) == 1

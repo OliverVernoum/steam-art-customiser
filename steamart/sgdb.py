@@ -67,7 +67,8 @@ def _is_webp(b):
 
 
 class Client:
-    def __init__(self, api_key, cache_dir: Path, *, transport=None, min_interval=0.5, ttl=86400, max_retries=4):
+    def __init__(self, api_key, cache_dir: Path, *, transport=None, min_interval=0.5, ttl=86400, max_retries=4,
+                 max_thumb_downloads=6):
         self._key = api_key
         self._dir = Path(cache_dir)
         self._min_interval = min_interval
@@ -75,6 +76,8 @@ class Client:
         self._max_retries = max_retries
         self._http = httpx.Client(transport=transport, timeout=15, follow_redirects=False)
         self._lock = threading.Lock()
+        # Thumbnails come from the CDN, not the API: skip API pacing but cap parallel downloads to stay polite.
+        self._thumb_slots = threading.BoundedSemaphore(max_thumb_downloads)
         self._next_ok = 0.0
         self._sleep = time.sleep
         self._now = time.time
@@ -105,10 +108,11 @@ class Client:
                 now = self._next_ok
             self._next_ok = now + self._min_interval
 
-    def _send(self, url, params=None, *, stream_cap=None, headers=None):
-        """GET with spacing and retries. Returns (response, body bytes)."""
+    def _send(self, url, params=None, *, stream_cap=None, headers=None, paced=True):
+        """GET with retries (and API spacing unless paced=False). Returns (response, body bytes)."""
         for attempt in range(self._max_retries + 1):
-            self._wait_turn()
+            if paced:
+                self._wait_turn()
             delay = min(2 ** attempt, 60) + random.random()
             try:
                 with self._http.stream("GET", url, params=params, headers=headers) as r:
@@ -211,7 +215,8 @@ class Client:
             return cp.read_bytes()
         except OSError:
             pass
-        resp, body = self._send(url, stream_cap=MAX_IMAGE)
+        with self._thumb_slots:
+            resp, body = self._send(url, stream_cap=MAX_IMAGE, paced=False)
         if not resp.headers.get("Content-Type", "").startswith("image/"):
             raise SGDBError("not an image")
         if not (body.startswith(_MAGIC) or _is_webp(body)):
