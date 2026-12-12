@@ -3,6 +3,16 @@
 Each `## vX.Y.Z` section becomes that version's GitHub release notes. Pushing a version bump in `pyproject.toml`
 to main publishes the release automatically (see `.github/workflows/release.yml`), so write the section first.
 
+## v1.3.1
+
+**Animated art now moves in the results grid too.** The app offers this update itself.
+
+- Animated artwork plays right in the result tiles, not only in the preview pane.
+- Only tiles you can see download their preview (about 2 MB each, once, then cached), and at most 6 play at a time;
+  the others show a still frame, so the browser stays smooth.
+- New **Animate tiles** checkbox (top right of the art browser, on by default, remembered) turns it off, for
+  slow or limited internet.
+
 ## v1.3.0
 
 **See animated art before you apply it.** If you have 1.2.x, the app offers this update itself

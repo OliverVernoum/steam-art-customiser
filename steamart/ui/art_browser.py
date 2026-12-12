@@ -4,13 +4,14 @@ Every network call runs in a worker thread (QThreadPool) so the window never fre
 Results come back through Qt signals, which are delivered on the UI thread.
 """
 import html
+import time
 from datetime import date
 from pathlib import Path
 from typing import Callable
 
 import httpx
-from PySide6.QtCore import (QBuffer, QByteArray, QObject, QRunnable, QSettings, QSize, Qt, QThreadPool, QUrl,
-                            Signal)
+from PySide6.QtCore import (QBuffer, QByteArray, QObject, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer,
+                            QUrl, Signal)
 from PySide6.QtGui import QColor, QIcon, QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QFrame, QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget)
@@ -28,16 +29,21 @@ TABS = [("Capsule", Art.CAPSULE, sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS),
         ("Icon", Art.ICON, sgdb.ICON_STYLES, ())]
 # Static art stays plain PNG/JPEG. Animated art is APNG (image/png) or WebP, which apply saves as .png
 # (SteamGridDB's own advice). SteamGridDB icons can't be WebP, so icons never ask for it.
-# Thumbnails show the first frame only. Animated art's thumbnail is a .webm video, so it gets a text tile instead;
-# only the selected one is downloaded and played in the preview pane.
+# Thumbnails show the first frame only. Animated art's thumbnail is a .webm video: with "Animate tiles" on, only the
+# tiles in view download it (once, cached) and at most MAX_PLAYING of them play; otherwise the tile is text only.
 MIMES = ("image/png", "image/jpeg")
 ANIMATED_MIMES = (*MIMES, "image/webp")
 PREVIEW = 220  # preview pane size; thumbnails are decoded no bigger than this
-ANIMATED_TEXT = "▶ Animated"  # tile label: the video plays in the preview pane when selected
+ANIMATED_TEXT = "▶ Animated"  # animated tile label; the clip plays in the tile (if enabled) and the preview pane
 VIDEO_LOADING_TEXT = "Loading preview…"
 VIDEO_FAILED_TEXT = "Animated — preview unavailable"
 NO_PREVIEW_TEXT = "No preview"
 BANNER_KEY = "browser/first_load_banner_dismissed"
+ANIMATE_KEY = "browser/animate_tiles"
+ANIMATE_TIP = ("Play animated artwork in the result tiles. Each animated tile in view downloads a ~2 MB preview "
+               "once (then it's cached).")
+MAX_PLAYING = 6  # grid videos decoding at once; the other animated tiles in view show a still frame
+TILE_FPS = 15  # tile icon updates per second per tile: smooth enough, and keeps the UI thread free
 BANNER_TEXT = ("First load downloads previews from SteamGridDB — this can take a few seconds. "
                "After that they're cached and load instantly.")
 
@@ -226,6 +232,14 @@ class ArtBrowser(QDialog):
         self._player = None  # created on the first animated preview
         self._video_token = 0  # bumped whenever the preview video stops; older downloads are ignored
         self._video_playing = False
+        # Grid tile videos, all for the current page and _tile_token (bumped to drop them):
+        self._tile_token = 0
+        self._anim: dict[int, QListWidgetItem] = {}  # animated tiles of this page, in list order
+        self._tile_files: dict[int, Path | None] = {}  # downloaded clip; None while downloading or if it failed
+        self._tile_players: dict[int, tuple] = {}  # asset id -> (QMediaPlayer, QVideoSink)
+        self._posters: set[int] = set()  # tiles whose icon already shows a video frame
+        self._frame_at: dict[int, float] = {}  # last icon update per tile, for the TILE_FPS throttle
+        self._sync_timer = QTimer(self, singleShot=True, interval=100, timeout=self._sync_tiles)  # debounce
         self.art = TABS[0][1]
         self.setWindowTitle(f"Artwork — {game.name}")
         self.resize(900, 650)
@@ -264,6 +278,12 @@ class ArtBrowser(QDialog):
             self.filters.append(f)
             self.tabs.addTab(f, name)
         self.tabs.currentChanged.connect(lambda _: self._load(reset=True))
+        self.animate = QCheckBox("Animate tiles")
+        self.animate.setToolTip(ANIMATE_TIP)
+        self.animate.setAccessibleName("Animate tiles")
+        self.animate.setChecked(_settings().value(ANIMATE_KEY, True, type=bool))
+        self.animate.toggled.connect(self._toggle_animate)
+        self.tabs.setCornerWidget(self.animate)  # one switch for every tab, beside the tab names
         layout.addWidget(self.tabs)
 
         self.results = QListWidget()
@@ -275,6 +295,7 @@ class ArtBrowser(QDialog):
         self.results.setWordWrap(True)
         self.results.setAccessibleName("Artwork results")
         self.results.currentItemChanged.connect(self._select)
+        self.results.verticalScrollBar().valueChanged.connect(lambda _: self._sync_timer.start())
         layout.addWidget(self.results, 1)
 
         pager = QHBoxLayout()
@@ -373,6 +394,8 @@ class ArtBrowser(QDialog):
         self._token += 1
         token = self._token
         self._stop_video()
+        self._stop_tiles()
+        self._anim.clear()
         self.thumb_pool.clear()  # drop queued thumbnails of the old page
         index = self.tabs.currentIndex()
         art = TABS[index][1]
@@ -400,6 +423,8 @@ class ArtBrowser(QDialog):
             return self._on_applied(result)
         if kind == "video":
             return self._play(result) if token == self._video_token else None
+        if kind == "tile":
+            return self._tile_downloaded(*result) if token == self._tile_token else None
         if token != self._token:
             return  # stale: the user changed filters or page since this was requested
         if kind == "assets":
@@ -446,10 +471,13 @@ class ArtBrowser(QDialog):
             item = QListWidgetItem(placeholder, ANIMATED_TEXT if video else "Loading…")
             item.setData(Qt.UserRole, asset)
             self.results.addItem(item)
-            if not video:
+            if video:
+                self._anim[asset["id"]] = item
+            else:
                 self._run(lambda a=asset: self._fetch_thumb(a), self._token, "thumb",
                           lambda t=self._token: t == self._token,
                           self.thumb_pool)  # list order = visible order, and the pool starts tasks FIFO
+        self._sync_timer.start()
 
     def _fetch_thumb(self, asset):
         """Worker thread: download and decode one thumbnail. (id, None) when there's nothing to show."""
@@ -540,6 +568,112 @@ class ArtBrowser(QDialog):
             self._player.stop()
             self._player.setSource(QUrl())  # release the file and the decoder
 
+    # --- animated grid tiles ---
+    def _toggle_animate(self, on):
+        _settings().setValue(ANIMATE_KEY, on)
+        if on:
+            return self._sync_timer.start()
+        self._stop_tiles()
+        placeholder = QIcon(_placeholder())
+        for item in self._anim.values():
+            item.setIcon(placeholder)  # back to the v1.3.0 text tile
+
+    def _visible_tiles(self) -> list[int]:
+        if not self.results.isVisible():
+            return []
+        view = self.results.viewport().rect()
+        return [aid for aid, item in self._anim.items() if self.results.visualItemRect(item).intersects(view)]
+
+    def _sync_tiles(self):
+        """Download the clips of animated tiles in view and play up to MAX_PLAYING of them; stop the rest."""
+        if self._closed or not self.animate.isChecked() or not self._anim or _media() is None:
+            return
+        visible = self._visible_tiles()
+        for aid in visible:
+            if aid not in self._tile_files:
+                self._tile_files[aid] = None
+                url, token = self._anim[aid].data(Qt.UserRole)["thumb"], self._tile_token
+                self._run(lambda a=aid, u=url: self._fetch_video(a, u), token, "tile",
+                          lambda t=token: t == self._tile_token, self.thumb_pool)
+        ready = [aid for aid in visible if self._tile_files.get(aid)]
+        # Tiles without a still frame yet go first, so every tile in view gets one; then the first ones keep playing.
+        want = ([a for a in ready if a not in self._posters] + [a for a in ready if a in self._posters])[:MAX_PLAYING]
+        for aid in [a for a in self._tile_players if a not in want]:
+            self._stop_tile(aid)  # its icon keeps the last frame
+        for aid in want:
+            if aid not in self._tile_players:
+                self._start_tile(aid)
+
+    def _fetch_video(self, aid, url):
+        """Worker thread: the tile's clip through the same checks and cache as the preview pane."""
+        try:
+            return aid, self.client.preview_video(url)
+        except Exception:  # offline, too big, not a video: the tile stays a text tile
+            return aid, None
+
+    def _tile_downloaded(self, aid, path):
+        if aid in self._anim:
+            self._tile_files[aid] = path
+            self._sync_timer.start()
+
+    def _start_tile(self, aid):
+        player_cls, sink_cls = _media()
+        player, sink = player_cls(self), sink_cls(self)  # no QAudioOutput: always silent
+        player.setVideoSink(sink)
+        player.setLoops(player_cls.Loops.Infinite)
+        sink.videoFrameChanged.connect(lambda frame: self._on_tile_frame(aid, sink, frame))
+        player.errorOccurred.connect(lambda *_: self._tile_failed(aid, player))
+        self._tile_players[aid] = player, sink
+        player.setSource(QUrl.fromLocalFile(str(self._tile_files[aid])))  # the vetted cached file
+        player.play()
+
+    def _on_tile_frame(self, aid, sink, frame):
+        if self._tile_players.get(aid, (None, None))[1] is not sink or not frame.isValid():
+            return  # a late frame from a stopped tile
+        now = time.monotonic()
+        if now - self._frame_at.get(aid, 0) < 1 / TILE_FPS:
+            return  # skipped before the costly conversion
+        image = frame.toImage()
+        if image.isNull():
+            return
+        self._frame_at[aid] = now
+        size = self.results.iconSize()
+        self._anim[aid].setIcon(QIcon(QPixmap.fromImage(image.scaled(size, Qt.KeepAspectRatio,
+                                                                     Qt.SmoothTransformation))))
+        if aid not in self._posters:
+            self._posters.add(aid)
+            self._sync_timer.start()  # a waiting tile may now take this slot
+
+    def _tile_failed(self, aid, player):
+        if self._tile_players.get(aid, (None,))[0] is player:
+            self._stop_tile(aid)
+            self._tile_files[aid] = None  # don't retry this page
+            self._sync_timer.start()
+
+    def _stop_tile(self, aid):
+        player, sink = self._tile_players.pop(aid)
+        player.stop()
+        player.setSource(QUrl())  # release the file and the decoder
+        player.deleteLater()
+        sink.deleteLater()
+
+    def _stop_tiles(self):
+        self._tile_token += 1  # queued downloads for these tiles are skipped
+        self._sync_timer.stop()
+        for aid in list(self._tile_players):
+            self._stop_tile(aid)
+        self._tile_files.clear()
+        self._posters.clear()
+        self._frame_at.clear()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_timer.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_timer.start()
+
     # --- apply / revert ---
     def _apply(self):
         item = self.results.currentItem()
@@ -602,4 +736,5 @@ class ArtBrowser(QDialog):
         self._closed = True
         self.thumb_pool.clear()  # queued thumbnails are no longer wanted
         self._stop_video()
+        self._stop_tiles()
         super().done(result)
