@@ -19,6 +19,8 @@ OutputBaseFilename=SteamArtCustomiser-{#AppVersion}-Windows-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=icon.ico
+UninstallDisplayIcon={app}\SteamArtCustomiser.exe
 LicenseFile=..\LICENSE
 UninstallDisplayName=Steam Art Customiser
 

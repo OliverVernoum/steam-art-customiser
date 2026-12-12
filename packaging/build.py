@@ -5,6 +5,7 @@ Run from the repo root inside a venv that has the app, pyinstaller installed:
 Output goes to dist/: a zip (Windows, macOS) or tar.gz (Linux). PyInstaller can't cross-compile,
 so each OS builds its own (the GitHub release workflow does all three).
 """
+import os
 import platform
 import shutil
 import subprocess
@@ -18,8 +19,11 @@ NAME = "SteamArtCustomiser"
 
 def main() -> Path:
     version = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]["version"]
+    icon = {"Windows": "icon.ico", "Darwin": "icon.icns"}.get(platform.system())  # Linux has no exe icon
     subprocess.run(
         [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed", "--name", NAME,
+         *(["--icon", str(ROOT / "packaging" / icon)] if icon else []),
+         "--add-data", f"{ROOT / 'steamart' / 'ui' / 'assets'}{os.pathsep}steamart/ui/assets",
          "--paths", str(ROOT), "--collect-submodules", "keyring",  # keyring finds its OS backends at runtime
          "--distpath", str(ROOT / "dist"), "--workpath", str(ROOT / "build"), "--specpath", str(ROOT / "build"),
          str(ROOT / "packaging" / "launch.py")],

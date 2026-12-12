@@ -17,6 +17,7 @@ from steamart.artnames import Art
 from steamart.backup import BackupStore
 from steamart.steam.library import Game
 from steamart.ui.art_browser import _Task, ask, warn
+from steamart.ui.theme import primary
 
 ROWS = [("Capsule", Art.CAPSULE, sgdb.GRID_STYLES, True), ("Wide", Art.WIDE, sgdb.GRID_STYLES, True),
         ("Hero", Art.HERO, sgdb.HERO_STYLES, True), ("Logo", Art.LOGO, sgdb.LOGO_STYLES, True),
@@ -60,6 +61,7 @@ class BulkDialog(QDialog):
         self._progress = _Progress()
         self._progress.changed.connect(self._on_progress)
         self._busy = False
+        self._names: list[str] = []  # game name per progress step, for the progress text
         self._closed = False  # results that arrive after the window closed are ignored
         self.setWindowTitle("Bulk apply missing art")
         self.resize(820, 560)
@@ -68,6 +70,8 @@ class BulkDialog(QDialog):
     # --- layout ---
     def _build(self):
         layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.setContentsMargins(16, 16, 16, 16)
         top = QHBoxLayout()
         self.preset = self._combo("Preset", [])
         self.save_btn = self._button("Save preset…", self._save_preset)
@@ -94,6 +98,7 @@ class BulkDialog(QDialog):
             grid.addWidget(self.checks[art], r, 0)
             grid.addWidget(QLabel("Style"), r, 1)
             grid.addWidget(self.styles[art], r, 2)
+        grid.setColumnStretch(3, 1)
         layout.addLayout(grid)
         opts = QHBoxLayout()
         self.kind = self._combo("Image type", ["Static", "Animated", "Both"])
@@ -118,7 +123,7 @@ class BulkDialog(QDialog):
 
         buttons = QHBoxLayout()
         self.preview_btn = self._button("Preview (dry run)", self.preview)
-        self.apply_btn = self._button("Apply", lambda: self.apply())  # lambda: clicked(bool) must not become force
+        self.apply_btn = primary(self._button("Apply", lambda: self.apply()))  # lambda: clicked(bool) must not become force
         self.apply_btn.setEnabled(False)
         self.cancel_btn = self._button("Cancel", self._cancel.set)
         self.cancel_btn.setEnabled(False)
@@ -129,6 +134,7 @@ class BulkDialog(QDialog):
 
         self.bar = QProgressBar()
         self.bar.setAccessibleName("Progress")
+        self.bar.setTextVisible(False)  # the summary line below says "12 of 40 — Portal 2"
         layout.addWidget(self.bar)
         self.summary = QLabel("")
         self.summary.setTextFormat(Qt.PlainText)  # error text can quote server data
@@ -261,6 +267,8 @@ class BulkDialog(QDialog):
     def _on_progress(self, done, total):
         self.bar.setMaximum(total)
         self.bar.setValue(done)
+        names = self._names
+        self.summary.setText(f"{done} of {total}" + (f" — {names[done - 1]}" if 0 < done <= len(names) else ""))
 
     def _report(self):
         return self._progress.changed.emit
@@ -274,8 +282,12 @@ class BulkDialog(QDialog):
         self.summary.setText("Looking up art…")
         grid, filters, cancelled, report = self.grid, self.filters(), self._cancel.is_set, self._report()
         # missing() checks the disk for every game: do it in the worker so the window stays responsive.
-        self._start(lambda: bulk.plan(bulk.missing(games, grid, arts), self.client, filters, cancelled, report),
-                    "plan")
+        def work():
+            jobs = bulk.missing(games, grid, arts)
+            self._names = [j.game.name for j in jobs]
+            return bulk.plan(jobs, self.client, filters, cancelled, report)
+
+        self._start(work, "plan")
 
     def _fill_table(self):
         self.table.setRowCount(len(self.jobs))
@@ -310,6 +322,7 @@ class BulkDialog(QDialog):
     def apply(self, force=False):
         jobs, check = self.jobs, (lambda: False) if force else self.steam_running
         self.summary.setText("Applying…")
+        self._names = [j.game.name for j in jobs if j.asset and not j.done]  # same filter as bulk.run
         self._start(lambda: bulk.run(jobs, self.http, self.grid, self.store, self._cancel.is_set,
                                      self._report(), check), "run")
 
@@ -329,7 +342,8 @@ class BulkDialog(QDialog):
             self.summary.setText(f"{ready} of {len(self.jobs)} slots have art to apply")
         else:
             n = sum(j.done for j in self.jobs)
-            self.summary.setText(f"Applied {n} of {ready} images")
+            self.summary.setText(f"Done! Applied {n} of {ready} images."
+                                 + (" Restart Steam to see them." if n else ""))
             if n:
                 self.applied.emit()
 

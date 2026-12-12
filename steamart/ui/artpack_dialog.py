@@ -15,6 +15,7 @@ from steamart import artnames
 from steamart.backup import BackupError
 from steamart.steam.library import Game
 from steamart.ui.art_browser import _Task, ask, warn
+from steamart.ui.theme import primary
 
 COLUMNS = ["Game (pack)", "Type", "Art type", "Matches", "Replaces existing art?", "Status"]
 STATUS = 5  # column number
@@ -37,6 +38,7 @@ class ArtPackDialog(QDialog):
         self._cancel = threading.Event()
         self._progress = _Progress()
         self._progress.changed.connect(self._on_progress)
+        self._names: list[str] = []  # game name per import step, for the progress text
         self._closed = False  # results that arrive after the window closed are ignored
         self.setWindowTitle("Import art pack")
         self.resize(820, 520)
@@ -45,6 +47,8 @@ class ArtPackDialog(QDialog):
 
     def _build(self):
         layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.setContentsMargins(16, 16, 16, 16)
         self.summary = QLabel("Reading pack…")
         self.summary.setTextFormat(Qt.PlainText)  # error text can quote pack data
         self.summary.setWordWrap(True)
@@ -58,9 +62,10 @@ class ArtPackDialog(QDialog):
         layout.addWidget(self.table, 1)
         self.bar = QProgressBar()
         self.bar.setAccessibleName("Progress")
+        self.bar.setTextVisible(False)  # the summary line says "12 of 40 — Portal 2"
         layout.addWidget(self.bar)
         buttons = QHBoxLayout()
-        self.import_btn = QPushButton("Import")
+        self.import_btn = primary(QPushButton("Import"))
         self.cancel_btn = QPushButton("Cancel")
         self.close_btn = QPushButton("Close")
         self.import_btn.clicked.connect(lambda: self.start_import())  # lambda: drop the clicked(bool) argument
@@ -89,6 +94,8 @@ class ArtPackDialog(QDialog):
     def _on_progress(self, done, total):
         self.bar.setMaximum(total)
         self.bar.setValue(done)
+        names = self._names
+        self.summary.setText(f"{done} of {total}" + (f" — {names[done - 1]}" if 0 < done <= len(names) else ""))
 
     def _load(self):
         from steamart import artpack  # lazy: only needed once a pack is opened
@@ -134,6 +141,7 @@ class ArtPackDialog(QDialog):
         for r in picked:
             self.table.item(r, STATUS).setText("")
         self.summary.setText("Importing…")
+        self._names = [g.name for _, g in pairs]
         self._set_busy(True)
         report = self._progress.changed.emit
         from steamart import artpack  # lazy, see _load
@@ -155,8 +163,9 @@ class ArtPackDialog(QDialog):
             self.table.item(self._rows_of[id(entry)], STATUS).setText("imported" if err is None else err)
             ok += err is None
         self._set_busy(False)
-        self.summary.setText(f"Imported {ok} of {len(self._rows_of)} images"
-                             + (" (cancelled)" if self._cancel.is_set() else ""))
+        self.summary.setText(f"Done! Imported {ok} of {len(self._rows_of)} images."
+                             + (" (cancelled)" if self._cancel.is_set() else "")
+                             + (" Restart Steam to see them." if ok else ""))
         if ok:
             self.applied.emit()
 

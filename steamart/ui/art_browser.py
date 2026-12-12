@@ -9,15 +9,16 @@ from pathlib import Path
 from typing import Callable
 
 import httpx
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtCore import QObject, QRunnable, QSettings, QSize, Qt, QThreadPool, Signal
+from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-                               QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget)
+                               QFrame, QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget)
 
 from steamart import apply, presets, sgdb
 from steamart.artnames import Art
 from steamart.backup import BackupStore
 from steamart.steam.library import Game
+from steamart.ui.theme import primary
 
 TABS = [("Capsule", Art.CAPSULE, sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS),
         ("Wide", Art.WIDE, sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS),
@@ -29,6 +30,9 @@ TABS = [("Capsule", Art.CAPSULE, sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS),
 # Thumbnails show the first frame only.
 MIMES = ("image/png", "image/jpeg")
 ANIMATED_MIMES = (*MIMES, "image/webp")
+BANNER_KEY = "browser/first_load_banner_dismissed"
+BANNER_TEXT = ("First load downloads previews from SteamGridDB — this can take a few seconds. "
+               "After that they're cached and load instantly.")
 
 
 class _Signals(QObject):
@@ -73,6 +77,16 @@ def ask(parent, title, text) -> bool:
 def warn(parent, title, text):
     """Warning shown as plain text."""
     _box(parent, QMessageBox.Warning, title, text, QMessageBox.Ok).exec()
+
+
+def _settings() -> QSettings:
+    return QSettings("steamart", "steamart")
+
+
+def _placeholder(size=150) -> QPixmap:
+    pix = QPixmap(size, size)
+    pix.fill(QColor("#1e2638"))
+    return pix
 
 
 def _year(stamp) -> str:
@@ -196,6 +210,10 @@ class ArtBrowser(QDialog):
     # --- layout ---
     def _build(self):
         layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.setContentsMargins(16, 16, 16, 16)
+        self.banner = self._make_banner()
+        layout.addWidget(self.banner)
         self.match = QComboBox()
         self.match.setAccessibleName("SteamGridDB match")
         self.match.currentIndexChanged.connect(lambda _: self._load(reset=True))
@@ -223,6 +241,8 @@ class ArtBrowser(QDialog):
         self.results.setResizeMode(QListWidget.Adjust)
         self.results.setMovement(QListWidget.Static)
         self.results.setIconSize(QSize(150, 150))
+        self.results.setSpacing(6)
+        self.results.setWordWrap(True)
         self.results.setAccessibleName("Artwork results")
         self.results.currentItemChanged.connect(self._select)
         layout.addWidget(self.results, 1)
@@ -245,7 +265,7 @@ class ArtBrowser(QDialog):
         self.preview.setAccessibleName("Preview")
         self.preview.setFixedSize(220, 220)
         self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setFrameShape(QLabel.Box)
+        self.preview.setStyleSheet("border: 1px solid #2e3a52; border-radius: 6px;")
         info = QVBoxLayout()
         self.details = QLabel("")
         self.details.setTextFormat(Qt.PlainText)  # author/style come from SteamGridDB users: show them literally
@@ -262,7 +282,7 @@ class ArtBrowser(QDialog):
         layout.addLayout(preview)
 
         buttons = QHBoxLayout()
-        self.apply_btn = QPushButton("Apply")
+        self.apply_btn = primary(QPushButton("Apply to Steam"))
         self.apply_btn.setAccessibleName("Apply selected artwork")
         self.apply_btn.setEnabled(False)
         self.apply_btn.clicked.connect(self._apply)
@@ -275,8 +295,30 @@ class ArtBrowser(QDialog):
         self.status.setWordWrap(True)
         buttons.addWidget(self.apply_btn)
         buttons.addWidget(self.revert_btn)
+        buttons.addSpacing(8)
         buttons.addWidget(self.status, 1)
         layout.addLayout(buttons)
+
+    def _make_banner(self) -> QFrame:
+        """Info bar shown until dismissed, but only while no thumbnail has been downloaded yet."""
+        banner = QFrame()
+        banner.setObjectName("banner")
+        row = QHBoxLayout(banner)
+        text = QLabel(BANNER_TEXT)
+        text.setWordWrap(True)
+        close = QPushButton("Got it")
+        close.setAccessibleName("Dismiss info")
+        close.clicked.connect(self._dismiss_banner)
+        row.addWidget(text, 1)
+        row.addWidget(close)
+        cache = Path(getattr(self.client, "_dir", "")) / "thumbs"
+        first_time = not (cache.is_dir() and any(cache.iterdir()))
+        banner.setVisible(first_time and not _settings().value(BANNER_KEY, False, type=bool))
+        return banner
+
+    def _dismiss_banner(self):
+        _settings().setValue(BANNER_KEY, True)
+        self.banner.hide()
 
     # --- threading ---
     def _run(self, fn, token, kind, current=lambda: True, pool=None):
@@ -311,7 +353,7 @@ class ArtBrowser(QDialog):
         self.prev.setEnabled(False)
         self.next.setEnabled(False)
         self.page_label.setText(f"Page {self.page + 1}")
-        self._status("Loading…")
+        self._status("Loading artwork…")
         page = self.page
         self._run(lambda: (art, *self.client.assets_page(art, **ids, **query, page=page)), token, "assets",
                   lambda: token == self._token)
@@ -362,10 +404,10 @@ class ArtBrowser(QDialog):
         if not assets:
             self._status("No artwork matches these filters.")
             return
-        self._status(f"{len(assets)} results")
-        placeholder = self.style().standardIcon(self.style().StandardPixmap.SP_FileIcon)
+        self._status(f"{len(assets)} artworks — click one to preview it")
+        placeholder = QIcon(_placeholder())
         for asset in assets:
-            item = QListWidgetItem(placeholder, "")
+            item = QListWidgetItem(placeholder, "Loading…")
             item.setData(Qt.UserRole, asset)
             self.results.addItem(item)
             fn = lambda a=asset: (a["id"], self.client.thumbnail(a["thumb"]))  # noqa: E731
@@ -381,6 +423,7 @@ class ArtBrowser(QDialog):
             item = self.results.item(i)
             if item.data(Qt.UserRole)["id"] == asset_id:
                 item.setIcon(QIcon(pix))
+                item.setText("")
                 if item is self.results.currentItem():
                     self._select(item)
 
@@ -397,7 +440,7 @@ class ArtBrowser(QDialog):
             self.preview.setText("Loading…")
         author = asset.get("author")
         author = (author.get("name") if isinstance(author, dict) else None) or "unknown"
-        self.details.setText(f"Size: {asset.get('width', '?')}x{asset.get('height', '?')}\n"
+        self.details.setText(f"{asset.get('width', '?')} × {asset.get('height', '?')} px\n"
                              f"Style: {asset.get('style', '?')}\nScore: {asset.get('score', 0)}\nBy: {author}")
         asset_id = asset.get("id")
         if isinstance(asset_id, int) and not isinstance(asset_id, bool):
@@ -435,7 +478,7 @@ class ArtBrowser(QDialog):
 
     def _on_applied(self, art):
         self._apply_finished()
-        self._status(f"Applied new {art.name.lower()} art.")
+        self._status(f"Done! New {art.name.lower()} art applied. Restart Steam if you don't see it yet.")
         self._refresh_revert()
         self.applied.emit()
 
