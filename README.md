@@ -13,7 +13,25 @@ A small desktop app (Python 3.12 + PySide6) that reads your local Steam library,
 - **Restart Steam** button (asks first, then closes Steam cleanly and starts it again).
 - **API keys** are kept in your operating system's keychain.
 
-## Setup and run
+## Download and install (no Python needed)
+
+Get the file for your computer from the [latest release](https://github.com/OliverVernoum/steam-art-customiser/releases/latest), under **Assets**:
+
+| Your computer | Download | Then |
+|---|---|---|
+| **Windows** | `SteamArtCustomiser-…-Windows-Setup.exe` | Run it and click through. No admin rights needed. It adds a Start menu entry and an uninstaller (Settings > Apps). If Windows SmartScreen says "Windows protected your PC", click **More info**, then **Run anyway**. That appears because the app isn't code-signed (signing certificates cost money). |
+| Windows, no install | `SteamArtCustomiser-…-Windows-portable.zip` | Unzip anywhere and run `SteamArtCustomiser.exe` inside the folder. |
+| **macOS** | `SteamArtCustomiser-…-macOS-arm64.zip` (Apple silicon M1 and later; Intel Macs: use [from source](#setup-and-run-from-source-for-developers)) | Unzip and drag **SteamArtCustomiser** to Applications. The first time, right-click it and choose **Open**. On newer macOS, if it's blocked, go to System Settings > Privacy & Security and click **Open Anyway**. That's because the app isn't signed by Apple. |
+| **Linux / Steam Deck** | `SteamArtCustomiser-…-Linux-x86_64.tar.gz` | Unpack it (on the Deck: Desktop Mode, right-click > Extract), open the folder in a terminal and run `./install.sh`. It needs no root and adds "Steam Art Customiser" to your app menu. |
+
+First run:
+1. Make a free SteamGridDB API key at <https://www.steamgriddb.com/profile/preferences/api>. The app asks for it the first time you open a game.
+2. Pick a game, pick some art, press **Apply**. **Close Steam first**, or use the app's **Restart Steam** button, because Steam overwrites changes made while it is running.
+3. Changed your mind? **Revert this game** or **Revert all** puts your old art back.
+
+The downloads are built automatically on GitHub's Windows, macOS and Linux machines when a release is published (see `.github/workflows/release.yml`). To build one yourself: install the app and `pyinstaller` in a venv, then run `python packaging/build.py`.
+
+## Setup and run (from source, for developers)
 
 You need Python 3.12 or newer.
 
@@ -224,6 +242,8 @@ MIT, see [LICENSE](LICENSE). The artwork itself belongs to its SteamGridDB artis
 ## Steam Deck
 
 **Not tested on a real Steam Deck.** The pieces below are verified only on desktop Linux (offscreen Qt at 1280x800, a no-root install script run in a temp HOME).
+
+Easiest: use the Linux download above (`./install.sh`, no Python needed). From source instead:
 
 1. Switch to Desktop Mode, open Konsole, and clone or copy this repo.
 2. Run `packaging/install-linux.sh`. It needs no root (SteamOS's root filesystem is read-only). It creates a venv in `~/.local/share/steamart/venv`, installs the app and writes `~/.local/share/applications/steamart.desktop`. Re-running it upgrades the install.
