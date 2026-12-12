@@ -3,6 +3,21 @@
 Each `## vX.Y.Z` section becomes that version's GitHub release notes. Pushing a version bump in `pyproject.toml`
 to main publishes the release automatically (see `.github/workflows/release.yml`), so write the section first.
 
+## v1.3.0
+
+**See animated art before you apply it.** If you have 1.2.x, the app offers this update itself
+(or use **More → Check for updates…**).
+
+- **Animated previews:** select an animated item (tiles marked **▶ Animated**) and its preview plays in the preview
+  pane, muted and looping. Only the one you select is downloaded (cached, at most 8 MB, from SteamGridDB only).
+  If your system can't play it, the pane says "Animated — preview unavailable".
+- **Fixed: update prompt not appearing.** The app now checks for updates every time it starts. Before, it
+  checked at most once a day, so a release made since your last check could stay hidden for up to 24 hours.
+- If the automatic update check can't reach GitHub, the status bar now says so instead of failing silently.
+- Each release is now installed and self-tested on a real Windows machine before it's published.
+
+Note: transparent animated logos show on a black background in the preview (the Steam library itself is not affected).
+
 ## v1.2.1
 
 **Animated art no longer loads forever.** If you have 1.2.0, the app offers this update itself.
