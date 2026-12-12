@@ -183,3 +183,7 @@ This is honest about what has **not** been verified:
 ## Attribution
 
 Artwork comes from [SteamGridDB](https://www.steamgriddb.com/) and belongs to its artists. The art browser links each asset back to its SteamGridDB page; please keep that link, credit the artist, and respect SteamGridDB's terms of use. This project is not affiliated with Valve or SteamGridDB.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The artwork itself belongs to its SteamGridDB artists and is not covered by this licence.
