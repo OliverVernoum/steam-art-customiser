@@ -5,8 +5,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest  # noqa: E402
 
 pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)  # skips if system Qt libs (libEGL) are missing
-from PySide6.QtCore import QStandardPaths, Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QInputDialog, QLabel, QMessageBox  # noqa: E402
+from PySide6.QtCore import QSettings, QStandardPaths, Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from steamart.ui.main_window import MainWindow  # noqa: E402
 from tests.fakesteam import make_fake_steam  # noqa: E402
@@ -16,6 +17,8 @@ from tests.fakesteam import make_fake_steam  # noqa: E402
 def _test_appdata(tmp_path, monkeypatch):
     QStandardPaths.setTestModeEnabled(True)  # never touch the real app data folder
     monkeypatch.setattr(MainWindow, "_appdata", lambda self: tmp_path / "appdata")  # and keep tests apart
+    QSettings.setDefaultFormat(QSettings.IniFormat)  # nor the real settings (e.g. a remembered Steam folder)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path / "settings"))
     yield
     QStandardPaths.setTestModeEnabled(False)
 
@@ -31,7 +34,10 @@ def test_games_and_filters(app, tmp_path, monkeypatch):
     assert w.current_account().id3 == "22202"
     assert w.proxy.rowCount() == 5
     w.search.setText("portal")
-    assert w.proxy.rowCount() == 2
+    w.search.setText("portal 2")
+    assert w.proxy.rowCount() == 5  # debounced: typing doesn't refilter on every key
+    QTest.qWait(300)
+    assert w.proxy.rowCount() == 1 and w.count.text() == "1 of 5 games"
     w.search.setText("")
     w.missing.setChecked(True)
     names = [w.proxy.index(i, 0).data() for i in range(w.proxy.rowCount())]
@@ -41,10 +47,10 @@ def test_games_and_filters(app, tmp_path, monkeypatch):
 def test_steam_not_found(app, tmp_path, monkeypatch):
     monkeypatch.setenv("STEAMART_STEAM_PATH", str(tmp_path / "nope"))
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr("steamart.ui.main_window.find_steam", lambda: None)
+    monkeypatch.setattr("steamart.ui.main_window.find_steam", lambda *a: None)
     w = MainWindow()
-    assert isinstance(w.centralWidget(), QLabel)
-    assert "Steam not found" in w.centralWidget().text()
+    assert w.stack.currentWidget() is w.nosteam_page and w.bar.isHidden()
+    assert w.nosteam_title.text() == "Steam not found"
 
 
 def test_shortcuts_and_kind_filter(app, tmp_path, monkeypatch):
@@ -68,40 +74,6 @@ def test_account_switch_reloads(app, tmp_path, monkeypatch):
     assert w.proxy.rowCount() == 5
     w.account_box.setCurrentIndex(next(i for i in range(w.account_box.count()) if w.account_box.itemData(i).id3 == "5"))
     assert w.proxy.rowCount() == 3  # no shortcuts for this account
-
-
-def test_api_key_dialog(app, tmp_path, monkeypatch):
-    import keyring
-    from keyring.backend import KeyringBackend
-
-    class Mem(KeyringBackend):
-        priority = 1
-        d = {}
-
-        def get_password(self, s, u):
-            return self.d.get((s, u))
-
-        def set_password(self, s, u, p):
-            self.d[(s, u)] = p
-
-        def delete_password(self, s, u):
-            self.d.pop((s, u), None)
-
-    old = keyring.get_keyring()
-    keyring.set_keyring(Mem())
-    try:
-        monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
-        warnings = []
-        monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a[2]))
-        w = MainWindow()
-        monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("bad key with spaces", True))
-        assert not w.ask_key() and warnings == ["That doesn't look like an API key"]
-        monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("abc123", True))
-        assert w.ask_key()
-        from steamart import secrets
-        assert secrets.get_key() == "abc123"
-    finally:
-        keyring.set_keyring(old)
 
 
 @pytest.fixture
@@ -136,16 +108,73 @@ def _settle(app):
     app.processEvents()
 
 
-def test_web_key_dialog_saves_and_deletes(app, tmp_path, monkeypatch, mem_keyring):
-    from steamart import secrets
+def test_settings_opens_dialog_and_resets_client(app, tmp_path, monkeypatch):
+    import steamart.ui.main_window as mw
+    from steamart.steam.paths import STEAMID64_BASE
+    seen = {}
+
+    class FakeSettings:
+        def __init__(self, parent, **kw):
+            seen.update(kw)
+            from PySide6.QtCore import QObject, Signal
+
+            class S(QObject):
+                keys_changed = Signal()
+            self.s = S()
+            self.keys_changed = self.s.keys_changed
+
+        def exec(self):
+            self.keys_changed.emit()
+
+        def deleteLater(self):
+            pass
+
     monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
-    monkeypatch.setattr("steamart.steam.webapi.owned_games_cached", lambda *a, **k: [])
+    monkeypatch.setattr(mw, "SettingsDialog", FakeSettings)
     w = MainWindow()
-    monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("webkey1", True))
-    assert w.ask_web_key() and secrets.get_key(name="steamwebapi") == "webkey1"
-    monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("", True))
-    assert w.ask_web_key() and secrets.get_key(name="steamwebapi") is None
-    _settle(app)
+    w.client = object()
+    w.open_settings()
+    assert w.client is None  # rebuilt with the new key
+    assert seen["steamid64"] == 22202 + STEAMID64_BASE and seen["cache_dir"] == tmp_path / "appdata" / "cache"
+
+
+def test_update_check_once_a_day_and_opt_out(app, tmp_path, monkeypatch):
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    w = MainWindow()
+    started = []
+    monkeypatch.setattr(w.pool, "start", lambda task: started.append(task))
+    monkeypatch.setenv("STEAMART_NO_UPDATE_CHECK", "1")
+    w.check_updates()
+    assert started == []
+    monkeypatch.delenv("STEAMART_NO_UPDATE_CHECK")
+    w.check_updates()
+    w.check_updates()  # same day: skipped
+    assert len(started) == 1
+    w.check_updates(manual=True)  # the menu item always checks
+    assert len(started) == 2
+
+
+def test_update_prompt_download_skip_and_latest(app, tmp_path, monkeypatch):
+    from PySide6.QtGui import QDesktopServices
+    from steamart import updates
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    w = MainWindow()
+    upd = updates.Update("9.0.0", updates.PAGE_PREFIX + "tag/v9.0.0")
+    opened, info, click = [], [], {"text": "Download…"}
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url.toString()))
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: 0)
+    monkeypatch.setattr(QMessageBox, "clickedButton",
+                        lambda self: next(b for b in self.buttons() if b.text() == click["text"]))
+    monkeypatch.setattr(QMessageBox, "information", lambda *a: info.append(a[2]))
+    w._update_found(False, upd)
+    assert opened == [upd.page]  # not an installed Windows copy: open the release page
+    click["text"] = "Skip this version"
+    w._update_found(False, upd)
+    opened.clear()
+    w._update_found(False, upd)  # skipped version: no prompt on automatic checks
+    assert opened == [] and QSettings().value("updates/skip") == "9.0.0"
+    w._update_found(True, None)
+    assert info and "latest version" in info[0]
 
 
 def test_owned_games_merge_and_filter(app, tmp_path, monkeypatch, mem_keyring):
@@ -389,10 +418,12 @@ def test_thumbnails_resolved_once_and_cached(app, tmp_path, monkeypatch):
 
     for _ in range(3):
         paint_all()
+    _settle(app)
     first = len(calls)
     assert first and len({c[1] for c in calls}) == first  # once per game, not once per paint
     w.refresh_art()
     paint_all()
+    _settle(app)
     assert len(calls) == 2 * first  # refresh clears the path cache
 
 
@@ -422,3 +453,110 @@ def test_enter_opens_browser_and_ctrl_f_focuses_search(app, tmp_path, monkeypatc
     w.search.clearFocus()
     QTest.keySequence(w, QKeySequence.Find)
     assert w.search.hasFocus()
+
+
+def test_thumbnail_loads_in_background(app, tmp_path, monkeypatch):
+    from PySide6.QtGui import QPixmap, QPixmapCache
+    from steamart.ui.main_window import NO_ART_ROLE
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    QPixmapCache.clear()
+    w = MainWindow()
+    _settle(app)  # the window may have started loading visible tiles already
+    w.refresh_art()
+    row = next(i for i, g in enumerate(w.model.games) if g.appid == 620)  # has custom art
+    changed = []
+    w.model.dataChanged.connect(lambda a, b, roles: changed.append(a.row()))
+    index = w.model.index(row)
+    assert index.data(Qt.DecorationRole) is None  # placeholder while loading; no disk work here
+    assert index.data(Qt.DecorationRole) is None and len(w.model.loading) == 1  # asked once, not twice
+    _settle(app)
+    assert isinstance(index.data(Qt.DecorationRole), QPixmap) and changed == [row]
+    shortcut = next(i for i, g in enumerate(w.model.games) if g.kind == "shortcut")
+    w.model.index(shortcut).data(Qt.DecorationRole)
+    _settle(app)
+    assert w.model.index(shortcut).data(Qt.DecorationRole) is None
+    assert w.model.index(shortcut).data(NO_ART_ROLE) is True  # no art anywhere: the tile says so
+
+
+def test_stale_thumbnail_ignored(app, tmp_path, monkeypatch):
+    from PySide6.QtGui import QPixmap, QPixmapCache
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    w = MainWindow()
+    _settle(app)
+    w.refresh_art()
+    row = next(i for i, g in enumerate(w.model.games) if g.appid == 620)
+    w.model.index(row).data(Qt.DecorationRole)
+    w.reload()  # e.g. account switch: the result, queued but not yet delivered, is now stale
+    _settle(app)
+    assert not QPixmapCache.find(w.model._key(620), QPixmap()) and not w.model.loading
+
+
+def test_empty_search_shows_message(app, tmp_path, monkeypatch):
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    w = MainWindow()
+    assert w.stack.currentWidget() is w.view
+    w.search.setText("no such game")
+    w._refilter()  # skip the debounce
+    assert w.stack.currentWidget() is w.empty and w.empty.text() == "No games match your search"
+    w.search.setText("")
+    w._refilter()
+    assert w.stack.currentWidget() is w.view
+
+
+def test_locate_steam_flow(app, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+    from steamart.ui.main_window import STEAM_PATH_KEY
+    monkeypatch.delenv("STEAMART_STEAM_PATH", raising=False)
+    monkeypatch.setattr("steamart.ui.main_window.find_steam", lambda remembered=None: None)
+    boxes = _plain_boxes(monkeypatch)
+    w = MainWindow()
+    assert w.stack.currentWidget() is w.nosteam_page
+    steam = make_fake_steam(tmp_path / "elsewhere")
+    picks = iter(["", str(tmp_path), str(steam)])  # cancel, a non-Steam folder, then the real one
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a: next(picks))
+    w.locate_button.click()
+    assert w.stack.currentWidget() is w.nosteam_page and not boxes
+    w.locate_button.click()
+    assert "doesn't look like a Steam folder" in boxes[0][0] and QSettings().value(STEAM_PATH_KEY) is None
+    w.locate_button.click()
+    assert QSettings().value(STEAM_PATH_KEY) == str(steam)
+    assert w.stack.currentWidget() is w.view and not w.bar.isHidden() and w.proxy.rowCount() == 5
+
+
+def test_remembered_steam_path_used(app, tmp_path, monkeypatch):
+    from steamart.ui.main_window import STEAM_PATH_KEY
+    monkeypatch.delenv("STEAMART_STEAM_PATH", raising=False)
+    QSettings().setValue(STEAM_PATH_KEY, str(make_fake_steam(tmp_path)))
+    assert MainWindow().proxy.rowCount() == 5
+
+
+def test_delegate_paints_every_state(app, tmp_path, monkeypatch):
+    from PySide6.QtGui import QImage, QPainter
+    from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    w = MainWindow()
+    w.resize(1280, 800)
+    w.show()
+    _settle(app)
+    delegate = w.view.itemDelegate()
+    image = QImage(200, 300, QImage.Format_ARGB32)
+    for row in range(w.proxy.rowCount()):  # loaded art, custom badge, no-art placeholder
+        for state in (QStyle.State_None, QStyle.State_MouseOver, QStyle.State_Selected):
+            option = QStyleOptionViewItem()
+            w.view.initViewItemOption(option)
+            option.rect = image.rect().adjusted(0, 0, -50, -50)
+            option.state |= state
+            image.fill(0)
+            p = QPainter(image)
+            delegate.paint(p, option, w.proxy.index(row, 0))
+            p.end()
+    assert w.grab().width() == 1280  # the whole grid paints too
+    assert w.proxy.index(0, 0).data(Qt.DisplayRole) and w.proxy.index(0, 0).data(Qt.ToolTipRole)
+
+
+def test_two_line_names_elide(app):
+    from PySide6.QtGui import QFont
+    from steamart.ui.main_window import _two_lines
+    lines = _two_lines("A very long game name that cannot possibly fit on two short lines", QFont(), 100)
+    assert len(lines) == 2 and lines[1].endswith("…")
+    assert _two_lines("Portal", QFont(), 100) == ["Portal"]

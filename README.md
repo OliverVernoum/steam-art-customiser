@@ -8,7 +8,7 @@ A small desktop app (Python 3.12 + PySide6) that reads your local Steam library,
 - **Search** box, a **Show** filter (All / Steam installed / Not installed / Non-Steam) and a **Missing capsule art only** filter.
 - **Per-game art browser** (double-click a game): tabs for Capsule, Wide, Hero, Logo and Icon; style, size, type (static/animated) and NSFW/humor filters; paging (50 per page); thumbnail previews; author, score and size details; a "View on SteamGridDB" attribution link; **Apply** and **Revert this game**. For non-Steam shortcuts it searches SteamGridDB by name and lets you pick the match.
 - **Bulk apply** (toolbar button; dry run, progress bar, cancel): see [Bulk apply](#bulk-apply).
-- **Owned games** that are not installed appear too (tooltip "Owned, not installed", shown under Show > Not installed) if you save a Steam Web API key with the **Steam Web API key...** toolbar button. See [Optional: Steam Web API key](#optional-steam-web-api-key).
+- **Owned games** that are not installed appear too (tooltip "Owned, not installed", shown under Show > Not installed) if you save a Steam Web API key in **Settings**. See [Optional: Steam Web API key](#optional-steam-web-api-key).
 - **Backups and revert**: see [Backups](#backups).
 - **Restart Steam** button (asks first, then closes Steam cleanly and starts it again).
 - **API keys** are kept in your operating system's keychain.
@@ -25,9 +25,17 @@ Get the file for your computer from the [latest release](https://github.com/Oliv
 | **Linux / Steam Deck** | `SteamArtCustomiser-…-Linux-x86_64.tar.gz` | Unpack it (on the Deck: Desktop Mode, right-click > Extract), open the folder in a terminal and run `./install.sh`. It needs no root and adds "Steam Art Customiser" to your app menu. |
 
 First run:
-1. Make a free SteamGridDB API key at <https://www.steamgriddb.com/profile/preferences/api>. The app asks for it the first time you open a game.
+1. A welcome screen walks you through it: press **Set up API key…**, then **Get a free key**, and paste the key. You can always change keys later in **Settings**.
 2. Pick a game, pick some art, press **Apply**. **Close Steam first**, or use the app's **Restart Steam** button, because Steam overwrites changes made while it is running.
-3. Changed your mind? **Revert this game** or **Revert all** puts your old art back.
+3. Changed your mind? **Revert this game** or **More > Revert all** puts your old art back.
+
+The first time you open a game, its previews are downloaded from SteamGridDB, which can take a few seconds. After that they're cached and load instantly.
+
+**Updates.** Once a day the app asks GitHub whether a newer version exists and offers it. On Windows (installed with the Setup.exe), **Update now** downloads the new installer, checks it against the SHA-256 checksum GitHub publishes for it, runs it and closes the app. Elsewhere, **Download…** opens the release page. Use **More > Check for updates…** any time. To turn the daily check off, set the environment variable `STEAMART_NO_UPDATE_CHECK=1`. The check sends no personal data, only a normal web request to GitHub.
+
+**Steam not found?** The app shows a **Locate Steam folder…** button. Pick your Steam folder once and it is remembered.
+
+**Prefer your system's look?** Set `STEAMART_THEME=system` to turn off the dark theme.
 
 The downloads are built automatically on GitHub's Windows, macOS and Linux machines when a release is published (see `.github/workflows/release.yml`). To build one yourself: install the app and `pyinstaller` in a venv, then run `python packaging/build.py`.
 
@@ -67,7 +75,7 @@ QT_QPA_PLATFORM=offscreen pytest   # headless machine / CI, no display needed
 
 (On Windows PowerShell: `$env:QT_QPA_PLATFORM="offscreen"; pytest`.)
 
-**Steam in an unusual place?** Set the `STEAMART_STEAM_PATH` environment variable to your Steam folder. Otherwise the app looks in the registry/default folders (Windows: registry then `C:\Program Files (x86)\Steam`; macOS: `~/Library/Application Support/Steam`; Linux: `~/.steam/steam`, `~/.local/share/Steam`, and the Flatpak folder).
+**Steam in an unusual place?** Use **Locate Steam folder…** on the "Steam not found" screen, or set the `STEAMART_STEAM_PATH` environment variable to your Steam folder. Otherwise the app looks in the registry/default folders (Windows: registry then `C:\Program Files (x86)\Steam`; macOS: `~/Library/Application Support/Steam`; Linux: `~/.steam/steam`, `~/.local/share/Steam`, and the Flatpak folder).
 
 ## API keys
 
@@ -76,11 +84,11 @@ QT_QPA_PLATFORM=offscreen pytest   # headless machine / CI, no display needed
 1. Go to [steamgriddb.com](https://www.steamgriddb.com/) and log in.
 2. Open Preferences: <https://www.steamgriddb.com/profile/preferences>
 3. Open the **API** section and generate a key.
-4. In the app, click **API key...** (it also asks the first time you open a game) and paste it.
+4. In the app, click **Settings** (it also opens the first time you open a game), paste the key and press **Save**. The app checks the key with SteamGridDB straight away. **Get a free key** in the same window opens the right page for you.
 
 ### Optional: Steam Web API key
 
-Only needed to list games you own but have not installed. Click **Steam Web API key...** in the toolbar and paste it (saving an empty box removes it). Get one at <https://steamcommunity.com/dev/apikey>. Your Steam profile's **Game details** must be set to **public**, or Steam returns an empty list.
+Only needed to list games you own but have not installed. Open **Settings**, press **Get a key** under "Steam Web API key", paste it and press **Save** (**Remove** deletes it). Get one at <https://steamcommunity.com/dev/apikey>. Your Steam profile's **Game details** must be set to **public**, or Steam returns an empty list.
 
 ### Where keys live
 
@@ -192,6 +200,9 @@ Before the app changes a file it copies the original away (`steamart/backup.py`)
 | `ui/main_window.py` | Main window: account picker, search and filters, game grid, toolbar actions (Settings menu for API keys, Bulk apply, Revert all, Art packs, Restart Steam). Fetches owned games in the background. |
 | `ui/art_browser.py` | Per-game art browser dialog. Network calls run in worker threads so the window never freezes. |
 | `ui/artpack_dialog.py` | The import preview window: a table of the pack's images and their matches, with Import, progress and Cancel. |
+| `ui/settings_dialog.py` | The Settings window for both API keys (get-a-key links, save and test, remove) and the first-run welcome screen. |
+| `ui/theme.py` | The dark theme, the app icon and the big accent "primary" button style. |
+| `updates.py` | The update check and the verified installer download (only this repo's release files, a redirect host allowlist, a size cap and a SHA-256 check). |
 | `ui/bulk_dialog.py` | The bulk apply window: options, Preview, Apply, progress bar, Cancel and a results table. Work runs in a worker thread. |
 
 ## Security notes

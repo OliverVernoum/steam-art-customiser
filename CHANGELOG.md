@@ -3,6 +3,34 @@
 Each `## vX.Y.Z` section becomes that version's GitHub release notes. Pushing a version bump in `pyproject.toml`
 to main publishes the release automatically (see `.github/workflows/release.yml`), so write the section first.
 
+## v1.2.0
+
+**A friendlier, faster, better-looking app.** Download the file for your computer under Assets. On Windows, run the
+`Setup.exe` again to update; future updates can be installed from inside the app.
+
+**Easier to use**
+- New **Settings** window for both API keys: **Get a free key** opens the right page, paste, **Save**, and the app
+  checks the key straight away. The optional Steam Web API key lives in the same window.
+- A **welcome screen** on first run walks you through the three steps.
+- **Update checks:** the app tells you when a new version is out. On Windows, **Update now** downloads the installer,
+  verifies its SHA-256 checksum and runs it. Turn the check off with `STEAMART_NO_UPDATE_CHECK=1`.
+- **Steam not found?** A **Locate Steam folder…** button, remembered for next time.
+- Tidier toolbar: rarer actions (art packs, Revert all, Refresh owned games, Check for updates) are under **More**.
+- Search reacts as you type (without lagging), "No games match" when nothing does, and a game count in the status bar.
+
+**Looks nicer**
+- Dark theme with an accent colour, rounded controls and an app icon (also used by the Windows installer).
+  Prefer your system's look? Set `STEAMART_THEME=system`.
+- New game tiles: rounded covers, hover highlight, a **Custom** badge, and a "No art" card with the game's name
+  instead of a blank square.
+- Art browser: big **Apply to Steam** button, clearer image details, "Loading…" placeholders.
+- Bulk apply and art packs show progress like "12 of 40 — Portal 2" and a clear summary at the end.
+
+**Runs smoother**
+- Library art now loads in the background, so scrolling a big library no longer stutters: in a 2,000-game test,
+  scrolling to new games went from about 110 ms to about 25 ms per repaint, and the window appears about 45% sooner.
+- The first time you open a game, a notice explains that previews are being downloaded (they're cached after that).
+
 ## v1.1.0
 
 **Now downloadable, no Python needed.** Pick your file under Assets:

@@ -100,3 +100,19 @@ def test_steamos_flatpak_and_symlink(tmp_path, monkeypatch):
     (tmp_path / ".steam").mkdir()
     (tmp_path / ".steam" / "steam").symlink_to(native)  # SteamOS: ~/.steam/steam -> native install
     assert paths.find_steam() == native.resolve()
+
+
+def test_remembered_path_after_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    picked = make_fake_steam(tmp_path / "picked")
+    assert paths.find_steam(picked) == picked.resolve()
+    assert paths.find_steam(str(tmp_path / "nothing-here")) is None  # a stale remembered path is skipped
+    env = make_fake_steam(tmp_path / "env")
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(env))
+    assert paths.find_steam(picked) == env.resolve()  # the env var still wins
+
+
+def test_looks_like_steam(tmp_path):
+    assert not paths.looks_like_steam(tmp_path)
+    (tmp_path / "userdata").mkdir()
+    assert paths.looks_like_steam(tmp_path)

@@ -15,9 +15,11 @@ def is_id(s: str) -> bool:
     return bool(re.fullmatch(r"[0-9]{1,20}", s))
 
 
-def _candidates():
+def _candidates(remembered=None):
     if env := os.environ.get("STEAMART_STEAM_PATH"):  # manual override for odd installs
         yield Path(env)
+    if remembered:  # a folder the user picked in the app
+        yield Path(remembered)
     if sys.platform == "win32":
         import winreg
 
@@ -37,10 +39,17 @@ def _candidates():
         yield home / "snap" / "steam" / "common" / ".local" / "share" / "Steam"  # Snap
 
 
-def find_steam() -> Path | None:
-    """Return the Steam root folder, or None if Steam isn't installed."""
-    for path in _candidates():
-        if (path / "steamapps").is_dir() or (path / "userdata").is_dir():
+def looks_like_steam(path: Path) -> bool:
+    return (path / "steamapps").is_dir() or (path / "userdata").is_dir()
+
+
+def find_steam(remembered: Path | str | None = None) -> Path | None:
+    """Return the Steam root folder, or None if Steam isn't installed.
+
+    `remembered` (a folder the user picked) is tried after STEAMART_STEAM_PATH, before the usual places.
+    """
+    for path in _candidates(remembered):
+        if looks_like_steam(path):
             return path.resolve()
     return None
 
