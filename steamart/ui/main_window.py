@@ -6,7 +6,8 @@ from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRunnable,
                             QSortFilterProxyModel, QStandardPaths, Qt, QThreadPool, Signal)
 from PySide6.QtGui import QAction, QColor, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QInputDialog, QLabel, QLineEdit,
-                               QListView, QMainWindow, QMessageBox, QToolBar)
+                               QListView, QMainWindow, QMenu, QMessageBox, QToolBar,
+                               QToolButton)
 
 from .. import secrets, sgdb
 from ..artnames import Art, existing, steam_default
@@ -33,13 +34,14 @@ class _OwnedSignals(QObject):
 class _OwnedTask(QRunnable):
     """Fetch owned games off the UI thread; the signals object lives on the window."""
 
-    def __init__(self, signals, token, key, steamid64, http):
+    def __init__(self, signals, token, key, steamid64, http, cache_dir, force=False):
         super().__init__()
-        self.signals, self.token, self.args = signals, token, (key, steamid64, http)
+        self.signals, self.token = signals, token
+        self.args, self.kwargs = (key, steamid64, http, cache_dir), {"force": force}
 
     def run(self):
         try:
-            games = webapi.owned_games(*self.args)
+            games = webapi.owned_games_cached(*self.args, **self.kwargs)
         except Exception as exc:  # shown in the status bar, never raised in a thread
             self.signals.failed.emit(self.token, exc)
         else:
@@ -138,8 +140,9 @@ class MainWindow(QMainWindow):
         self.account_box = QComboBox()
         self.account_box.setAccessibleName("Account")
         self.search = QLineEdit(placeholderText="Search games")
+        self.search.setMinimumWidth(160)  # the toolbar is busy; keep search usable
         self.search.setAccessibleName("Search games")
-        self.missing = QCheckBox("Missing capsule art only")
+        self.missing = QCheckBox("Missing art")
         self.missing.setAccessibleName("Missing capsule art only")
         self.kind_box = QComboBox()
         self.kind_box.setAccessibleName("Show")
@@ -157,9 +160,17 @@ class MainWindow(QMainWindow):
         web_action.setToolTip(WEB_KEY_HINT)
         bulk_action = QAction("Bulk apply…", self, triggered=self.open_bulk)
         restart_action = QAction("Restart Steam", self, triggered=self.restart_steam)
-        bar.addAction(key_action)
-        bar.addAction(web_action)
+        settings = QToolButton(text="Settings", popupMode=QToolButton.InstantPopup)
+        settings.setMenu(QMenu(settings))
+        settings.menu().addActions([key_action, web_action])
+        self.refresh_action = QAction("Refresh owned games", self, triggered=lambda: self.reload(force=True))
+        self.refresh_action.setEnabled(False)  # needs a Steam Web API key
+        revert_action = QAction("Revert all…", self, triggered=self.revert_all)
+        revert_action.setToolTip("Restore the original art for every game the app changed")
+        bar.addWidget(settings)
         bar.addAction(bulk_action)
+        bar.addAction(revert_action)
+        bar.addAction(self.refresh_action)
         bar.addAction(restart_action)
         self.client = self.http = None  # built on first use
         self.stores = {}
@@ -209,7 +220,7 @@ class MainWindow(QMainWindow):
         self.proxy.set_filters(self.search.text(), self.missing.isChecked(), self.kind_box.currentData())
         self.count.setText(f"{self.proxy.rowCount()} games")
 
-    def reload(self):
+    def reload(self, force=False):
         acct = self.current_account()
         if not self.steam or not acct:
             return
@@ -220,16 +231,19 @@ class MainWindow(QMainWindow):
         self.model.refresh_custom()
         self.model.endResetModel()
         self._refilter()
-        self._fetch_owned(acct)
+        self._fetch_owned(acct, force)
 
-    def _fetch_owned(self, acct):
+    def _fetch_owned(self, acct, force=False):
         """If the user saved a Web API key, list owned games in the background."""
         self.owned_token += 1
         key = secrets.get_key(name="steamwebapi")
+        self.refresh_action.setEnabled(bool(key))
         if key:
             self.http = self.http or httpx.Client(timeout=30)
             steamid64 = int(acct.id3) + STEAMID64_BASE
-            self.pool.start(_OwnedTask(self.owned_signals, (self.owned_token, acct.id3), key, steamid64, self.http))
+            cache_dir = self._appdata() / "cache" / "owned"
+            self.pool.start(_OwnedTask(self.owned_signals, (self.owned_token, acct.id3), key, steamid64,
+                                       self.http, cache_dir, force))
 
     def _owned_done(self, token, owned):
         if token != (self.owned_token, getattr(self.current_account(), "id3", None)):
@@ -296,19 +310,24 @@ class MainWindow(QMainWindow):
                 key = secrets.get_key()
             if key is None:
                 return None
-            cache = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
-            self.client = sgdb.Client(key, Path(cache) / "cache")
+            self.client = sgdb.Client(key, self._appdata() / "cache")
             self.http = self.http or httpx.Client(timeout=30)
         return self.client
+
+    def _appdata(self) -> Path:
+        return Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
+
+    def _store(self) -> BackupStore:
+        """The backup store for the current account; needs no API key."""
+        acct = self.current_account()
+        return self.stores.setdefault(acct.id3, BackupStore(self._appdata() / "backups" / acct.id3))
 
     def _art_setup(self):
         """What both art dialogs need: (client, backup store), or None if there's no SteamGridDB key."""
         client = self._client()
         if client is None:
             return None
-        acct = self.current_account()
-        appdata = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
-        return client, self.stores.setdefault(acct.id3, BackupStore(appdata / "backups" / acct.id3))
+        return client, self._store()
 
     def open_browser(self, game):
         from .art_browser import ArtBrowser  # lazy: keeps this window usable on its own
@@ -331,6 +350,28 @@ class MainWindow(QMainWindow):
                             setup[1], process.steam_running, self)
         dialog.applied.connect(self.refresh_art)
         dialog.exec()
+
+    def revert_all(self):
+        store = self._store()
+        count = len(store.games())
+        if not count:
+            QMessageBox.information(self, "Revert all",
+                                    "Nothing to revert — the app hasn't changed any art for this account.")
+            return
+        text = (f"Restore the original art for {count} games? Art the app applied will be removed "
+                "and your previous files put back.")
+        if process.steam_running():
+            text += " Steam is running and may need a restart to show the change."
+        if QMessageBox.question(self, "Revert all", text, QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            store.revert_all(self.current_account().grid_dir)
+        except OSError as exc:
+            QMessageBox.warning(self, "Revert all", f"Couldn't restore all the art: {exc}")
+            return
+        self.statusBar().showMessage(f"Reverted {count} games", 10000)
+        self.refresh_art()
 
     def refresh_art(self):
         QPixmapCache.clear()
