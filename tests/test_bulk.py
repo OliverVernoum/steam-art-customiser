@@ -1,0 +1,76 @@
+"""Bulk apply end to end: plan (dry run) -> run -> revert, with a fake SteamGridDB."""
+import httpx
+import pytest
+
+from steamart import apply, bulk, sgdb
+from steamart.artnames import Art
+from steamart.backup import BackupStore
+from steamart.steam.library import Game
+from tests.fakesteam import PNG_1X1
+
+CDN = "https://cdn2.steamgriddb.com"
+
+
+def fake_sgdb(request: httpx.Request) -> httpx.Response:
+    path = request.url.path
+    if path.startswith("/api/v2/search/autocomplete/"):
+        return httpx.Response(200, json={"success": True, "data": [{"id": 77, "name": "My Emu Game"}]})
+    if path.startswith("/api/v2/grids/"):
+        assets = [{"id": 1, "score": 2, "url": f"{CDN}/grid/low.png", "thumb": f"{CDN}/thumb/low.png"},
+                  {"id": 2, "score": 9, "url": f"{CDN}/grid/best.png", "thumb": f"{CDN}/thumb/best.png"}]
+        return httpx.Response(200, json={"success": True, "data": assets})
+    if request.url.host == "cdn2.steamgriddb.com":
+        return httpx.Response(200, content=PNG_1X1, headers={"Content-Type": "image/png"})
+    return httpx.Response(404, json={"success": False, "errors": ["Game not found."]})
+
+
+@pytest.fixture
+def setup(tmp_path):
+    transport = httpx.MockTransport(fake_sgdb)
+    client = sgdb.Client("test-key", tmp_path / "cache", transport=transport, min_interval=0)
+    http = httpx.Client(transport=transport)
+    grid = tmp_path / "grid"
+    grid.mkdir()
+    (grid / "620p.jpg").write_bytes(b"\xff\xd8\xff old art")  # existing custom art must be left alone
+    return client, http, grid, BackupStore(tmp_path / "backups")
+
+
+def test_plan_run_revert(setup):
+    client, http, grid, store = setup
+    games = [Game(620, "Portal 2"), Game(400, "Portal"), Game(3001019365, "My Emu Game", kind="shortcut")]
+
+    jobs = bulk.missing(games, grid, [Art.CAPSULE])
+    assert [j.game.appid for j in jobs] == [400, 3001019365]  # Portal 2 already has art
+
+    seen = []
+    bulk.plan(jobs, client, progress=lambda d, t: seen.append((d, t)))
+    assert seen[-1] == (2, 2)
+    assert all(j.asset["id"] == 2 for j in jobs)  # top score wins
+    assert not (grid / "400p.png").exists()  # dry run wrote nothing
+
+    bulk.run(jobs, http, grid, store)
+    assert all(j.done and not j.error for j in jobs)
+    assert (grid / "400p.png").read_bytes() == PNG_1X1
+    assert (grid / "3001019365p.png").is_file()
+    assert (grid / "620p.jpg").is_file()
+
+    store.revert_all(grid)
+    assert not (grid / "400p.png").exists() and (grid / "620p.jpg").is_file()
+
+
+def test_cancel_and_steam_running(setup):
+    client, http, grid, store = setup
+    jobs = bulk.plan(bulk.missing([Game(400, "Portal")], grid, [Art.CAPSULE]), client, cancelled=lambda: True)
+    assert jobs[0].asset is None  # cancelled before any request
+
+    bulk.plan(jobs, client)
+    with pytest.raises(apply.SteamRunningError):
+        bulk.run(jobs, http, grid, store, steam_running=lambda: True)
+    assert not (grid / "400p.png").exists()
+
+
+def test_invalid_key_stops_plan(tmp_path):
+    transport = httpx.MockTransport(lambda r: httpx.Response(401, json={"success": False, "errors": ["bad key"]}))
+    client = sgdb.Client("bad", tmp_path, transport=transport, min_interval=0)
+    with pytest.raises(sgdb.InvalidKeyError):
+        bulk.plan([bulk.Job(Game(400, "Portal"), Art.CAPSULE)], client)
