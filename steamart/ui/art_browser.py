@@ -3,6 +3,7 @@
 Every network call runs in a worker thread (QThreadPool) so the window never freezes.
 Results come back through Qt signals, which are delivered on the UI thread.
 """
+import functools
 import html
 import time
 from datetime import date
@@ -36,6 +37,7 @@ ANIMATED_MIMES = (*MIMES, "image/webp")
 PREVIEW = 220  # preview pane size; thumbnails are decoded no bigger than this
 ANIMATED_TEXT = "▶ Animated"  # animated tile label; the clip plays in the tile (if enabled) and the preview pane
 VIDEO_LOADING_TEXT = "Loading preview…"
+VIDEO_TIMEOUT_MS = 15000  # no frame by then: give up and say so
 VIDEO_FAILED_TEXT = "Animated — preview unavailable"
 NO_PREVIEW_TEXT = "No preview"
 BANNER_KEY = "browser/first_load_banner_dismissed"
@@ -113,13 +115,21 @@ def _decode(data: bytes, box=PREVIEW) -> QImage:
     return reader.read()  # animated WebP/APNG: frame 0 only
 
 
+@functools.cache
 def _media():
-    """(QMediaPlayer, QVideoSink), or None when this Qt lacks QtMultimedia. Imported late so the app starts without it."""
+    """(QMediaPlayer, QVideoSink), or None when video can't play here. Imported late so the app starts without it.
+
+    QtMultimedia can import fine yet have no working backend (seen on Windows 11): such a player never reports an
+    error, so previews would sit on "Loading…" forever. Checked once per run.
+    """
     try:
         from PySide6.QtMultimedia import QMediaPlayer, QVideoSink
     except ImportError:
         return None
-    return QMediaPlayer, QVideoSink
+    probe = QMediaPlayer()
+    ok = probe.isAvailable()
+    probe.deleteLater()
+    return (QMediaPlayer, QVideoSink) if ok else None
 
 
 def _year(stamp) -> str:
@@ -546,12 +556,18 @@ class ArtBrowser(QDialog):
 
     def _play(self, path):
         self._video_playing = True
+        self._got_frame = False
+        token = self._video_token
+        # Catch any other silent failure: no frame in time means it isn't going to play.
+        QTimer.singleShot(VIDEO_TIMEOUT_MS, self, lambda: token == self._video_token and self._video_playing
+                          and not self._got_frame and self._video_failed())
         self._player.setSource(QUrl.fromLocalFile(str(path)))  # the vetted cached file, never the network URL
         self._player.play()
 
     def _on_frame(self, frame):
         if not self._video_playing or not frame.isValid():
             return
+        self._got_frame = True
         image = frame.toImage()
         if not image.isNull():
             self.preview.setPixmap(QPixmap.fromImage(image.scaled(self.preview.size(), Qt.KeepAspectRatio,

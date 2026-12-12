@@ -79,7 +79,7 @@ def test_player_cap_and_poster_for_every_tile_in_view(tmp_path, fake_media):
     visible = dlg._visible_tiles()
     assert len(visible) > MAX
     assert list(dlg._tile_players) == visible[:MAX]
-    for _ in range(3):
+    for _ in range(-(-len(visible) // MAX)):  # one round per MAX tiles; how many fit in view depends on fonts/DPI
         frames(dlg)
         assert len(dlg._tile_players) <= MAX
     assert dlg._posters == set(visible)  # tiles over the cap got a still frame too
@@ -114,7 +114,7 @@ def test_icon_updates_are_throttled(tmp_path, fake_media):
     key = dlg._anim[aid].icon().cacheKey()
     sink.videoFrameChanged.emit(FakeFrame(64, 32))
     assert dlg._anim[aid].icon().cacheKey() == key
-    time.sleep(1 / art_browser.TILE_FPS)
+    time.sleep(2 / art_browser.TILE_FPS)  # Windows' clock ticks every ~15.6 ms, so leave margin
     sink.videoFrameChanged.emit(FakeFrame(64, 32))
     assert dlg._anim[aid].icon().cacheKey() != key
 

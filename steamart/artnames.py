@@ -43,13 +43,15 @@ def steam_default(steam: Path, appid: int, art: Art = Art.CAPSULE) -> Path | Non
     shortcut: Steam has moved this cache around (flat files in older clients, per-app
     subfolders in newer ones); if thumbnails go missing after a Steam update, check here.
     """
-    stem = {Art.CAPSULE: "library_600x900", Art.WIDE: "header", Art.HERO: "library_hero",
-            Art.LOGO: "logo", Art.ICON: "icon"}[art]
+    # Newer clients also use library_capsule / library_header (seen mixed in one cache on Windows 11, Dec 2026).
+    stems = {Art.CAPSULE: ("library_600x900", "library_capsule"), Art.WIDE: ("header", "library_header"),
+             Art.HERO: ("library_hero",), Art.LOGO: ("logo",), Art.ICON: ("icon",)}[art]
     cache = steam / "appcache" / "librarycache"
-    flat = cache / f"{appid}_{stem}.jpg"
-    if flat.is_file():
-        return flat
     folder = cache / str(appid)
-    if folder.is_dir():
-        return next(folder.rglob(f"{stem}.*"), None)
+    for stem in stems:
+        flat = cache / f"{appid}_{stem}.jpg"
+        if flat.is_file():
+            return flat
+        if folder.is_dir() and (found := next(folder.rglob(f"{stem}.*"), None)):
+            return found
     return None

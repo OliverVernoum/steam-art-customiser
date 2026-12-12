@@ -566,3 +566,26 @@ def test_unusable_thumbnail_says_no_preview(tmp_path, response):
     assert [dlg.results.item(i).text() for i in range(2)] == [art_browser.NO_PREVIEW_TEXT] * 2
     dlg.results.setCurrentRow(0)
     assert dlg.preview.text() == art_browser.NO_PREVIEW_TEXT
+
+
+def test_media_unavailable_backend_means_no_video(monkeypatch):
+    QtMultimedia = pytest.importorskip("PySide6.QtMultimedia")
+    art_browser._media.cache_clear()
+    monkeypatch.setattr(QtMultimedia.QMediaPlayer, "isAvailable", lambda self: False)
+    try:
+        assert art_browser._media() is None  # so previews fall back instead of "Loading…" forever
+    finally:
+        art_browser._media.cache_clear()
+
+
+def test_video_without_frames_times_out(tmp_path, fake_media, monkeypatch):
+    monkeypatch.setattr(art_browser, "VIDEO_TIMEOUT_MS", 50)
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), video_assets)
+    dlg.results.setCurrentRow(0)
+    settle(dlg)
+    assert dlg._player.log[-1] == "play"  # playing, but the fake never sends a frame
+    deadline = time.monotonic() + 2
+    while dlg.preview.text() != art_browser.VIDEO_FAILED_TEXT and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    assert dlg.preview.text() == art_browser.VIDEO_FAILED_TEXT

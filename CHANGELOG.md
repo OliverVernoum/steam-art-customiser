@@ -13,6 +13,15 @@ to main publishes the release automatically (see `.github/workflows/release.yml`
 - New **Animate tiles** checkbox (top right of the art browser, on by default, remembered) turns it off, for
   slow or limited internet.
 
+**Fixes from testing on a real Windows 11 PC**
+- **Steam's own art was missing for many games** (for example Cyberpunk 2077, Apex Legends, Destiny 2), showing
+  "No art". Newer Steam clients name their cached art `library_capsule` / `library_header`; the app now finds both
+  the old and new names.
+- **Animated previews could sit on "Loading…" forever** on PCs where Qt's video player loads but can't play. The app
+  now detects that and says "Animated — preview unavailable", and gives up on any preview that shows no frame
+  within 15 seconds.
+- The test suite now runs cleanly on Windows without admin rights or Developer Mode (symlink tests are skipped there).
+
 ## v1.3.0
 
 **See animated art before you apply it.** If you have 1.2.x, the app offers this update itself

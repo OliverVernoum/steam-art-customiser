@@ -104,6 +104,7 @@ def test_steamos_flatpak_and_symlink(tmp_path, monkeypatch):
 
 def test_remembered_path_after_env(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setattr(paths.sys, "platform", "linux")  # not the real registry / Program Files Steam on a Windows PC
     picked = make_fake_steam(tmp_path / "picked")
     assert paths.find_steam(picked) == picked.resolve()
     assert paths.find_steam(str(tmp_path / "nothing-here")) is None  # a stale remembered path is skipped
