@@ -1,17 +1,51 @@
-# Builds the downloadable app on real Windows, macOS and Linux machines and attaches the files to the release.
-# Publishing a release on GitHub (tag like v1.1.0) runs it; "Run workflow" on the Actions tab builds without a release.
+# Builds and tests the app on real Windows, macOS and Linux machines.
+# - Push to main: build + test. If pyproject.toml's version has no release yet (e.g. v1.2.0), publish one automatically,
+#   with notes from that version's CHANGELOG.md section and the downloads attached.
+# - Release published by hand on GitHub: attach the downloads to it.
+# - "Run workflow" on the Actions tab: build only; files are kept as run artifacts.
 name: Build downloads
 
 on:
+  push:
+    branches: [main]
   release:
     types: [published]
   workflow_dispatch:
 
 permissions:
-  contents: write  # needed to attach files to the release
+  contents: write  # create releases and attach files
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false  # never cut a publish off halfway
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          publish=false
+          if [ "${{ github.event_name }}" = push ] \
+             && ! gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+             && [ -z "$(git ls-remote --tags origin "refs/tags/v$version")" ]; then
+            publish=true
+            # Refuse to publish without release notes: CHANGELOG.md needs a "## v$version" section.
+            grep -Eq "^## v${version//./\\.}( |$)" CHANGELOG.md || { echo "::error::CHANGELOG.md has no '## v$version' section"; exit 1; }
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "version $version, publish $publish"
+
   build:
+    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -44,11 +78,10 @@ jobs:
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
-          $version = python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging\windows-installer.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ needs.check.outputs.version }}" packaging\windows-installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Attach to the release
+      - name: Attach to the hand-made release
         if: github.event_name == 'release'
         shell: bash
         env:
@@ -58,7 +91,7 @@ jobs:
           files=(dist/*.zip dist/*.tar.gz dist/*.exe)
           gh release upload "${{ github.event.release.tag_name }}" "${files[@]}" --clobber
 
-      - name: Keep files on manual runs
+      - name: Keep files for the publish job / manual runs
         if: github.event_name != 'release'
         uses: actions/upload-artifact@v4
         with:
@@ -68,3 +101,24 @@ jobs:
             dist/*.tar.gz
             dist/*.exe
           if-no-files-found: error
+
+  publish:
+    needs: [check, build]  # only runs if every OS built and passed its tests
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          awk -v v="v$VERSION" '$1 == "##" { if (f) exit; f = ($2 == v); next } f' CHANGELOG.md > notes.md
+          test -s notes.md
+          shopt -s nullglob
+          files=(dist/*.zip dist/*.tar.gz dist/*.exe)
+          [ "${#files[@]}" -ge 4 ] || { echo "::error::expected 4 download files, got ${#files[@]}"; exit 1; }
+          gh release create "v$VERSION" "${files[@]}" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file notes.md
