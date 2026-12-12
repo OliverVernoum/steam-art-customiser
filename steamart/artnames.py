@@ -30,8 +30,11 @@ def filename(appid: int, art: Art, ext: str = ".png") -> str:
 
 
 def existing(grid: Path, appid: int, art: Art) -> list[Path]:
-    """Custom art files already in grid/ for this game and art type."""
-    return [p for ext in EXTS if (p := grid / filename(appid, art, ext)).is_file()]
+    """Custom art files already in grid/ for this game and art type.
+
+    Links are skipped: is_file() follows them, and copying or deleting one would touch another file.
+    """
+    return [p for ext in EXTS if (p := grid / filename(appid, art, ext)).is_file() and not p.is_symlink()]
 
 
 def steam_default(steam: Path, appid: int, art: Art = Art.CAPSULE) -> Path | None:

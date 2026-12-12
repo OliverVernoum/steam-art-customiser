@@ -28,3 +28,9 @@ def test_existing_and_defaults(tmp_path):
     sub.mkdir()
     (sub / "library_600x900.jpg").write_bytes(PNG_1X1)
     assert steam_default(steam, 70) == sub / "library_600x900.jpg"
+
+
+def test_existing_skips_links(tmp_path):
+    (tmp_path / "999p.png").write_bytes(b"other game")
+    (tmp_path / "123p.png").symlink_to(tmp_path / "999p.png")
+    assert existing(tmp_path, 123, Art.CAPSULE) == []

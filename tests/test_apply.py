@@ -1,9 +1,13 @@
+import json
+import sys
+import threading
+
 import httpx
 import pytest
 
 from steamart.apply import (MAX_IMAGE_BYTES, SteamRunningError, UnsupportedImage,
                             apply_image, download, sniff)
-from steamart.artnames import Art
+from steamart.artnames import Art, existing
 from steamart.backup import BackupStore
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"data"
@@ -49,8 +53,9 @@ def test_download_ok():
 @pytest.mark.parametrize("url", ["http://cdn2.steamgriddb.com/x.png", "https://evil.com/x.png",
                                  "https://steamgriddb.com.evil.com/x.png"])
 def test_download_rejects_bad_urls(url):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as err:
         download(url, client())
+    assert url not in str(err.value) and "x.png" not in str(err.value)  # never echo the URL into the UI
 
 
 def test_download_rejects_big_and_non_image():
@@ -58,3 +63,53 @@ def test_download_rejects_big_and_non_image():
         download(URL, client(body=PNG + b"x" * MAX_IMAGE_BYTES))
     with pytest.raises(UnsupportedImage):
         download(URL, client(ctype="text/html"))
+
+
+@pytest.mark.parametrize("name,points_at", [("440p.png", "999p.png"), ("440p.jpg", "../secret")])
+def test_link_in_slot_refused_before_any_change(tmp_path, name, points_at):
+    grid = tmp_path / "grid"
+    grid.mkdir()
+    (grid / "999p.png").write_bytes(b"other game")
+    (tmp_path / "secret").write_bytes(b"private key")
+    (grid / name).symlink_to(points_at)
+    store = BackupStore(tmp_path / "b")
+    with pytest.raises(ValueError):
+        apply_image(grid, 440, Art.CAPSULE, PNG, store)
+    assert sorted(p.name for p in grid.iterdir()) == sorted(["999p.png", name])
+    assert (grid / "999p.png").read_bytes() == b"other game"
+    assert (tmp_path / "secret").read_bytes() == b"private key"
+    assert not (tmp_path / "b").exists()  # nothing backed up, nothing recorded
+
+
+def test_concurrent_applies_keep_every_record(tmp_path):
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # switch threads very often, so a missing lock shows up
+    try:
+        race(tmp_path)
+    finally:
+        sys.setswitchinterval(old)
+
+
+def race(tmp_path):
+    for trial in range(50):
+        grid = tmp_path / str(trial) / "grid"
+        grid.mkdir(parents=True)
+        (grid / "620p.png").write_bytes(b"orig capsule")
+        (grid / "620_hero.png").write_bytes(b"orig hero")
+        store = BackupStore(grid.parent / "b")
+        start = threading.Barrier(3)
+
+        def go(art, data):
+            start.wait()
+            apply_image(grid, 620, art, data, store)
+
+        jobs = [(Art.CAPSULE, PNG), (Art.CAPSULE, b"\xff\xd8\xff" + b"jpg"), (Art.HERO, PNG)]
+        threads = [threading.Thread(target=go, args=job) for job in jobs]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        assert set(json.loads(store.manifest_path.read_text())["620"]) == {"CAPSULE", "HERO"}
+        assert len(existing(grid, 620, Art.CAPSULE)) == 1  # one capsule left, not two or none
+        store.revert(grid, 620)
+        assert sorted(p.name for p in grid.iterdir()) == ["620_hero.png", "620p.png"]
+        assert (grid / "620p.png").read_bytes() == b"orig capsule"
+        assert (grid / "620_hero.png").read_bytes() == b"orig hero"
