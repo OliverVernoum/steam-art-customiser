@@ -8,3 +8,4 @@ dist/
 # never commit secrets or local config
 .env
 *.key
+*.bundle
