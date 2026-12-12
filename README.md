@@ -150,13 +150,17 @@ What each defence protects against, and where it lives:
 
 | Defence | Protects against | File |
 |---|---|---|
-| **Path-traversal checks**: file names are built from integer ids and a fixed list of suffixes, then resolved and checked to be inside the grid folder | A bad name like `../../x` writing outside `config/grid/` | `apply.py` (`_in_grid`), `backup.py` (`safe_path`), `artnames.py` |
-| **Download host allowlist, https only, no redirects**: only `*.steamgriddb.com` | A malicious or hijacked link making the app fetch from another server | `apply.py` (`download`), `sgdb.py` (`_is_sgdb_url`, `follow_redirects=False`) |
+| **Path-traversal checks**: file names are built only from integer ids and a fixed list of suffixes, so they can't contain `/` or `..` | A bad name like `../../x` writing outside `config/grid/` | `artnames.py` (`filename`), `backup.py` (`safe_path`) |
+| **Symlinks refused**: a slot file that is a link is refused before any backup or write; revert never deletes or copies through a link; backups are written via temp file + replace | A link like `123p.png -> 999p.png` (or `-> ~/.ssh/id_rsa`) tricking the app into overwriting, deleting or copying another file | `apply.py` (`_refuse_links`), `backup.py`, `artnames.py` (`existing`) |
+| **Plain-text rendering of untrusted strings**: Qt treats text that looks like HTML as rich text, and some widgets make links clickable. Game names, authors, scores and error messages are always shown as plain text; the only link is built from a trusted URL and an integer id | A hostile name or API reply injecting a clickable `steam://` or phishing link | `ui/art_browser.py` (`ask`, `warn`), `ui/bulk_dialog.py`, `ui/main_window.py` |
+| **Strict validation of API replies**: every field from SteamGridDB is type-checked and length-capped, unknown fields dropped | A malformed or hostile reply crashing the app or smuggling text into the UI | `sgdb.py` (`assets_page`, `search`) |
+| **Download host allowlist, https only, no redirects**: only `*.steamgriddb.com` | A malicious or hijacked link making the app fetch from another server | `apply.py` (`download`), `sgdb.py` (`is_sgdb_url`) |
 | **Size caps**: 20 MB per applied image, 10 MB per thumbnail, 5 MB per API reply, 16 MB per VDF file | A hostile server or file filling memory or disk | `apply.py`, `sgdb.py`, `steam/vdf.py` |
 | **Content-Type plus magic-byte checks** | A server labelling non-image data as an image; the real format is read from the first bytes | `apply.py` (`sniff`), `sgdb.py` (`thumbnail`) |
 | **Untrusted VDF limits**: depth limit, unknown types rejected, errors raised as `VDFError` | Corrupt or crafted Steam files crashing the app | `steam/vdf.py` |
-| **Untrusted backup manifest validation**: manifest file names must match a strict pattern and belong to the game being reverted | A tampered `manifest.json` making revert overwrite or delete other files | `backup.py` (`SAFE_NAME`, `safe_path`) |
-| **Keys in the OS keychain** | Keys sitting in plain text files | `secrets.py` |
+| **Untrusted backup manifest validation**: the whole manifest's shape is checked, file names must match a strict pattern and belong to the game; a damaged manifest stops the app *before* it changes anything; edits are locked and fsync'd | A tampered or half-written `manifest.json` making the app delete art without a backup | `backup.py` (`BackupError`, `SAFE_NAME`, `safe_path`) |
+| **Keys in the OS keychain, insecure backends refused**: the null backend and `keyrings.alt` plaintext backends are rejected | Keys sitting in plain text files, or silently not saved | `secrets.py` |
+| **UNC library paths skipped** (`\\server\share`) | On Windows, touching a remote path can send your login hash to that server | `steam/library.py` |
 | **Web API key never in logs or errors**: the key travels in the URL, so `webapi.py` replaces network errors with a fixed message and turns down `httpx`'s URL logging | Leaking the key through error dialogs or log files | `steam/webapi.py` |
 | **Writes only to `config/grid/` and the app's own data folder**; `shortcuts.vdf` and `localconfig.vdf` are read-only | Damaging your Steam setup | `apply.py`, `backup.py`, `steam/shortcuts.py` |
 | **No secrets in the repo** (`.env`, `*.key` are git-ignored) | Accidentally publishing a key | `.gitignore` |
@@ -172,6 +176,9 @@ This is honest about what has **not** been verified:
 - Animated art is not supported (animated results can be listed but only PNG/JPEG is applied).
 - Release-year format in the shortcut match list is unverified (the app assumes a Unix timestamp).
 - Bulk apply and the owned-games list need a real SteamGridDB / Steam account to verify. Web API reply size is capped at 10 MB.
+- If you replace a file the app wrote with your own file **of the same name**, the next apply in that slot deletes it, because the backup records say the app wrote that name. Keep your own art under a different extension, or back it up first.
+- A backup manifest that has been hand-edited into a valid but false state can't be detected.
+- Steam is checked when you press Apply; if Steam starts during the download, the image is still applied without asking again.
 
 ## Attribution
 

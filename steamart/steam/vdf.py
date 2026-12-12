@@ -32,6 +32,7 @@ def _unescape(s: str) -> str:
 
 def loads(text: str) -> dict:
     """Parse text VDF into nested dicts of str -> str | dict."""
+    text = text.removeprefix("\ufeff")  # a byte-order mark from Notepad is not a key
     root: dict = {}
     stack = [root]
     key = None

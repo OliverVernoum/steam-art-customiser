@@ -55,3 +55,7 @@ def test_bom_file(tmp_path):
     f = tmp_path / "a.vdf"
     f.write_bytes(b"\xef\xbb\xbf" + b'"a" { "b" "c" }')
     assert vdf.load(f) == {"a": {"b": "c"}}  # a BOM must not break the first key
+
+
+def test_loads_ignores_byte_order_mark():
+    assert vdf.loads('﻿"a" { "b" "c" }') == {"a": {"b": "c"}}
