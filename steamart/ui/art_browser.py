@@ -14,7 +14,7 @@ from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget)
 
-from steamart import apply, sgdb
+from steamart import apply, presets, sgdb
 from steamart.artnames import Art
 from steamart.backup import BackupStore
 from steamart.steam.library import Game
@@ -93,10 +93,12 @@ def describe(exc: Exception) -> str:
 class _Filters(QWidget):
     """Filter controls for one tab."""
 
-    def __init__(self, name, art, styles, dimensions):
+    def __init__(self, name, art, styles, dimensions, preset_list):
         super().__init__()
+        self.art, self.presets = art, preset_list
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
+        self.preset = self._combo(f"{name} preset", ["Custom", *(p.name for p in preset_list)], row, "Preset")
         self.style = self._combo(f"{name} style", ["Any", *styles], row, "Style")
         self.dims = self._combo(f"{name} dimensions", ["Default", *dimensions], row, "Size") if dimensions else None
         self.kind = self._combo(f"{name} type", ["Static", "Animated", "Both"], row, "Type")
@@ -117,12 +119,36 @@ class _Filters(QWidget):
         row.addWidget(combo)
         return combo
 
+    def _controls(self):
+        return [w for w in (self.style, self.dims, self.kind, self.nsfw, self.humor) if w]
+
     def changed(self, slot):
-        for combo in (self.style, self.dims, self.kind):
-            if combo:
-                combo.currentIndexChanged.connect(slot)
-        self.nsfw.toggled.connect(slot)
-        self.humor.toggled.connect(slot)
+        for w in self._controls():
+            signal = w.currentIndexChanged if isinstance(w, QComboBox) else w.toggled
+            signal.connect(slot)
+            signal.connect(self._to_custom)  # a hand change leaves the preset
+        self.preset.currentIndexChanged.connect(lambda i: self._apply_preset(i) or slot())
+
+    def _to_custom(self, *_):
+        self.preset.blockSignals(True)
+        self.preset.setCurrentIndex(0)
+        self.preset.blockSignals(False)
+
+    def _apply_preset(self, index):
+        if index == 0:
+            return
+        p = self.presets[index - 1]
+        controls = self._controls()
+        for w in controls:
+            w.blockSignals(True)  # no reload or flip to Custom per control: the caller reloads once
+        self.style.setCurrentIndex(max(0, self.style.findText(p.styles.get(self.art, ""))))
+        if self.dims:
+            self.dims.setCurrentIndex(max(0, self.dims.findText(p.dimensions.get(self.art, ""))))
+        self.kind.setCurrentIndex(presets.KINDS.index(p.types))
+        self.nsfw.setChecked(p.nsfw)
+        self.humor.setChecked(p.humor)
+        for w in controls:
+            w.blockSignals(False)
 
     def query(self) -> dict:
         pick = lambda c: () if c is None or c.currentIndex() == 0 else (c.currentText(),)  # noqa: E731
@@ -138,8 +164,9 @@ class ArtBrowser(QDialog):
     applied = Signal()  # after any successful apply or revert, so the main window can reload thumbnails
 
     def __init__(self, game: Game, grid: Path, client: sgdb.Client, http: httpx.Client, store: BackupStore,
-                 steam_running: Callable[[], bool], parent=None):
+                 steam_running: Callable[[], bool], parent=None, presets_path=None):
         super().__init__(parent)
+        self.presets = presets.load(presets_path or presets.default_path())
         self.game, self.grid, self.client, self.http = game, grid, client, http
         self.store, self.steam_running = store, steam_running
         self.pool = QThreadPool.globalInstance()
@@ -178,7 +205,7 @@ class ArtBrowser(QDialog):
         self.tabs.setAccessibleName("Artwork type")
         self.filters = []
         for name, art, styles, dims in TABS:
-            f = _Filters(name, art, styles, dims)
+            f = _Filters(name, art, styles, dims, self.presets)
             if art in sgdb.DEFAULT_DIMENSIONS:
                 f.dims.setToolTip("Default uses the standard sizes for this art type")
             f.changed(lambda *_: self._load(reset=True))

@@ -9,14 +9,14 @@ from typing import Callable
 import httpx
 from PySide6.QtCore import QObject, QThreadPool, QUrl, Qt, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-                               QProgressBar, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
+                               QLabel, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
 
-from steamart import apply, bulk, sgdb
+from steamart import apply, bulk, presets, sgdb
 from steamart.artnames import Art
 from steamart.backup import BackupStore
 from steamart.steam.library import Game
-from steamart.ui.art_browser import _Task, ask
+from steamart.ui.art_browser import _Task, ask, warn
 
 ROWS = [("Capsule", Art.CAPSULE, sgdb.GRID_STYLES, True), ("Wide", Art.WIDE, sgdb.GRID_STYLES, True),
         ("Hero", Art.HERO, sgdb.HERO_STYLES, True), ("Logo", Art.LOGO, sgdb.LOGO_STYLES, True),
@@ -48,8 +48,10 @@ class BulkDialog(QDialog):
     applied = Signal()  # after a run that applied at least one image
 
     def __init__(self, games: list[Game], grid, client: sgdb.Client, http: httpx.Client, store: BackupStore,
-                 steam_running: Callable[[], bool], parent=None):
+                 steam_running: Callable[[], bool], parent=None, presets_path=None):
         super().__init__(parent)
+        self.presets_path = presets_path or presets.default_path()
+        self.dimensions: dict = {}  # from the chosen preset; there are no controls for them
         self.games, self.grid, self.client, self.http = games, grid, client, http
         self.store, self.steam_running = store, steam_running
         self.pool = QThreadPool.globalInstance()
@@ -66,6 +68,17 @@ class BulkDialog(QDialog):
     # --- layout ---
     def _build(self):
         layout = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.preset = self._combo("Preset", [])
+        self.save_btn = self._button("Save preset…", self._save_preset)
+        self.delete_btn = self._button("Delete preset", self._delete_preset)
+        self.sizes = QLabel("")
+        self.sizes.setTextFormat(Qt.PlainText)
+        self.sizes.setAccessibleName("Preset sizes")
+        for w in (QLabel("Preset"), self.preset, self.save_btn, self.delete_btn, self.sizes):
+            top.addWidget(w)
+        top.addStretch()
+        layout.addLayout(top)
         intro = QLabel("Finds games in your library with no custom art and picks SteamGridDB's top-rated image. "
                        "Untick \"Installed games only\" to include owned games that aren't installed. "
                        "Nothing is written until you press Apply.")
@@ -95,6 +108,13 @@ class BulkDialog(QDialog):
             opts.addWidget(w)
         opts.addStretch()
         layout.addLayout(opts)
+        self._load_presets("Default")
+        self._applying = False  # True while a preset fills the controls, so that isn't a manual change
+        for box in (*self.checks.values(), self.nsfw, self.humor, self.installed_only):
+            box.toggled.connect(self._edited)
+        for combo in (*self.styles.values(), self.kind):
+            combo.currentIndexChanged.connect(self._edited)
+        self.preset.currentIndexChanged.connect(self._preset_chosen)
 
         buttons = QHBoxLayout()
         self.preview_btn = self._button("Preview (dry run)", self.preview)
@@ -136,20 +156,92 @@ class BulkDialog(QDialog):
         button.clicked.connect(slot)
         return button
 
+    # --- presets ---
+    def _current(self, name="Custom") -> presets.Preset:
+        """The controls as a Preset."""
+        return presets.Preset(
+            name, tuple(a for a, box in self.checks.items() if box.isChecked()),
+            {a: c.currentText() for a, c in self.styles.items() if c.currentIndex() > 0}, dict(self.dimensions),
+            self.kind.currentText().lower(), self.nsfw.isChecked(), self.humor.isChecked(),
+            self.installed_only.isChecked())
+
+    def _load_presets(self, select):
+        self.presets = presets.load(self.presets_path)
+        self.preset.blockSignals(True)
+        self.preset.clear()
+        self.preset.addItems([p.name for p in self.presets] + ["Custom"])  # plain text, even for hand-edited names
+        names = [p.name for p in self.presets]
+        self.preset.setCurrentIndex(names.index(select) if select in names else len(names))
+        self.preset.blockSignals(False)
+        self._show_preset_state()
+
+    def _selected(self):
+        i = self.preset.currentIndex()
+        return self.presets[i] if i < len(self.presets) else None  # None = "Custom"
+
+    def _show_preset_state(self):
+        chosen = self._selected()
+        self.delete_btn.setEnabled(chosen is not None and not chosen.builtin)
+        self.sizes.setText("Sizes: " + ", ".join(f"{LABEL[a]} {d}" for a, d in self.dimensions.items())
+                           if self.dimensions else "")
+
+    def _preset_chosen(self):
+        p = self._selected()
+        if p:
+            self._applying = True
+            for art, box in self.checks.items():
+                box.setChecked(art in p.arts)
+            for art, combo in self.styles.items():
+                combo.setCurrentIndex(combo.findText(p.styles.get(art, "Any")))
+            self.kind.setCurrentIndex(presets.KINDS.index(p.types))
+            self.nsfw.setChecked(p.nsfw)
+            self.humor.setChecked(p.humor)
+            self.installed_only.setChecked(p.installed_only)
+            self.dimensions = dict(p.dimensions)
+            self._applying = False
+        self._show_preset_state()
+
+    def _edited(self, *_):
+        if not self._applying and self._selected():  # a hand change leaves the preset: show "Custom"
+            self.preset.blockSignals(True)
+            self.preset.setCurrentIndex(len(self.presets))
+            self.preset.blockSignals(False)
+            self._show_preset_state()
+
+    def _save_preset(self):
+        name, ok = QInputDialog.getText(self, "Save preset", "Preset name:")
+        name = name.strip()
+        if not ok:
+            return
+        if not name or len(name) > presets.MAX_NAME:
+            return warn(self, "Save preset", f"Give the preset a name of 1 to {presets.MAX_NAME} characters.")
+        if name == "Custom" or any(p.name == name and p.builtin for p in self.presets):
+            return warn(self, "Save preset", "That name is reserved. Pick another name.")
+        if not any(self.checks[a].isChecked() for a in self.checks):
+            return warn(self, "Save preset", "Tick at least one art type first.")
+        if any(p.name == name for p in self.presets) and not ask(self, "Save preset", f"Replace preset \"{name}\"?"):
+            return
+        mine = [p for p in self.presets if not p.builtin and p.name != name]
+        try:
+            presets.save(self.presets_path, [*mine, self._current(name)])
+        except OSError as exc:
+            return warn(self, "Save preset", f"Couldn't save the preset: {exc}")
+        self._load_presets(name)
+
+    def _delete_preset(self):
+        p = self._selected()
+        if not p or p.builtin or not ask(self, "Delete preset", f"Delete preset \"{p.name}\"?"):
+            return
+        try:
+            presets.delete(self.presets_path, p.name)
+        except OSError as exc:
+            return warn(self, "Delete preset", f"Couldn't delete the preset: {exc}")
+        self._load_presets("Custom")
+
     # --- options ---
     def filters(self) -> dict:
-        kind = self.kind.currentText().lower()
-        out = {}
-        for art, combo in self.styles.items():
-            # "any" = include NSFW too; SteamGridDB's "true" would mean NSFW *only*
-            f = {"nsfw": "any" if self.nsfw.isChecked() else "false",
-                 "humor": "any" if self.humor.isChecked() else "false"}
-            if combo.currentIndex() > 0:
-                f["styles"] = (combo.currentText(),)
-            if kind != "both":
-                f["types"] = (kind,)
-            out[art] = f
-        return out
+        current = self._current()
+        return {art: presets.filters_for(current, art) for art in self.styles}
 
     # --- worker plumbing ---
     def _start(self, fn, kind):

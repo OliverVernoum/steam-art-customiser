@@ -1,5 +1,6 @@
 """BulkDialog (offscreen) with a fake SteamGridDB."""
 import os
+import json
 import threading
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -7,9 +8,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import httpx
 from PySide6.QtCore import QRunnable, Qt, QThreadPool
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
 
-from steamart import bulk, sgdb
+from steamart import bulk, presets, sgdb
 from steamart.artnames import Art
 from steamart.backup import BackupStore
 from steamart.steam.library import Game
@@ -30,7 +31,7 @@ def make(tmp_path, running=False, status=200):
     seen = []
 
     def fake(request):
-        seen.append(request.url.path)
+        seen.append(str(request.url) if request.url.path.startswith("/api/v2/") else request.url.path)
         path = request.url.path
         if path.startswith("/api/v2/") and status != 200:
             return httpx.Response(status, json={"success": False, "errors": ["bad"]})
@@ -45,7 +46,8 @@ def make(tmp_path, running=False, status=200):
     grid = tmp_path / "grid"
     grid.mkdir()
     dlg = BulkDialog([Game(620, "Portal 2", installed=True)], grid, client, httpx.Client(transport=transport),
-                     BackupStore(tmp_path / "backups"), lambda: running)
+                     BackupStore(tmp_path / "backups"), lambda: running,
+                     presets_path=tmp_path / "presets.json")
     dlg.checks[next(a for a in dlg.checks if a.name == "ICON")].setChecked(False)
     return dlg, grid, seen
 
@@ -214,3 +216,91 @@ def test_allow_nsfw_includes_both(tmp_path):
     dlg, _, _ = make(tmp_path)
     dlg.nsfw.setChecked(True)
     assert all(f["nsfw"] == "any" for f in dlg.filters().values())
+
+
+# --- presets ---
+def choose(dlg, name):
+    dlg.preset.setCurrentIndex(dlg.preset.findText(name))
+
+
+def test_preset_sets_controls_and_plan_filters(tmp_path):
+    dlg, _, seen = make(tmp_path)
+    choose(dlg, "Clean (no logo grids)")
+    assert dlg.styles[Art.CAPSULE].currentText() == "no_logo" and dlg.styles[Art.LOGO].currentText() == "official"
+    dlg.preview_btn.click()
+    settle()
+    grids = [u for u in seen if "/grids/" in u]
+    assert grids and all("styles=no_logo" in u for u in grids)
+    assert any("/logos/" in u and "styles=official" in u for u in seen)
+    assert not any("/heroes/" in u and "styles=" in u for u in seen)
+
+
+def test_vertical_preset_limits_arts_and_size(tmp_path):
+    dlg, _, seen = make(tmp_path)
+    choose(dlg, "Vertical capsules only")
+    assert [a for a, box in dlg.checks.items() if box.isChecked()] == [Art.CAPSULE]
+    assert dlg.sizes.text() == "Sizes: Capsule 600x900"
+    dlg.preview_btn.click()
+    settle()
+    assert dlg.table.rowCount() == 1 and "dimensions=600x900" in seen[-1] and "/grids/" in seen[-1]
+    choose(dlg, "Default")  # back to the defaults: sizes cleared
+    assert dlg.sizes.text() == "" and dlg.checks[Art.HERO].isChecked()
+
+
+def test_manual_change_shows_custom(tmp_path):
+    dlg, *_ = make(tmp_path)
+    choose(dlg, "Material")
+    assert dlg.preset.currentText() == "Material"
+    dlg.nsfw.setChecked(True)
+    assert dlg.preset.currentText() == "Custom" and not dlg.delete_btn.isEnabled()
+    choose(dlg, "Material")
+    assert not dlg.nsfw.isChecked() and dlg.styles[Art.HERO].currentText() == "material"
+    dlg.styles[Art.HERO].setCurrentIndex(0)
+    assert dlg.preset.currentText() == "Custom"
+
+
+def test_save_and_delete_user_preset(tmp_path, monkeypatch):
+    dlg, *_ = make(tmp_path)
+    path = tmp_path / "presets.json"
+    answers = iter([("  Mine  ", True), ("", True), ("Material", True), ("Mine", True)])
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: next(answers))
+    shown = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda self, *a: shown.append(self.text()) or QMessageBox.Yes)
+    dlg.styles[Art.HERO].setCurrentText("blurred")
+    dlg.save_btn.click()
+    assert dlg.preset.currentText() == "Mine" and dlg.delete_btn.isEnabled()
+    assert [p.name for p in presets.load(path)][-1] == "Mine"
+    dlg.save_btn.click()  # empty name
+    dlg.save_btn.click()  # built-in name
+    assert len(shown) == 2 and not any(p.name == "Material (custom)" for p in presets.load(path))
+    dlg.nsfw.setChecked(True)
+    dlg.save_btn.click()  # overwrite "Mine": asks first
+    assert "Replace" in shown[-1]
+    assert presets.load(path)[-1].nsfw is True and len([p for p in presets.load(path) if not p.builtin]) == 1
+    dlg.delete_btn.click()
+    assert dlg.preset.currentText() == "Custom" and presets.load(path) == presets.BUILTIN
+    assert dlg.preset.findText("Mine") == -1
+
+
+def test_cancelled_save_and_no_art_types(tmp_path, monkeypatch):
+    dlg, *_ = make(tmp_path)
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("Mine", False))
+    dlg.save_btn.click()
+    assert not (tmp_path / "presets.json").exists()
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("Mine", True))
+    shown = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda self, *a: shown.append(self.text()))
+    for box in dlg.checks.values():
+        box.setChecked(False)
+    dlg.save_btn.click()
+    assert shown and not (tmp_path / "presets.json").exists()
+
+
+def test_user_preset_name_is_plain_text(tmp_path):
+    (tmp_path / "presets.json").write_text(json.dumps({"version": 1, "presets": [
+        {"name": "<b>hi</b>", "arts": ["HERO"], "styles": {}, "dimensions": {}, "types": "both", "nsfw": False,
+         "humor": True, "installed_only": True}]}))
+    dlg, *_ = make(tmp_path)
+    choose(dlg, "<b>hi</b>")
+    assert [a for a, box in dlg.checks.items() if box.isChecked()] == [Art.HERO] and dlg.kind.currentText() == "Both"
+    assert dlg.sizes.textFormat() == Qt.PlainText

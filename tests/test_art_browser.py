@@ -1,4 +1,5 @@
 """ArtBrowser dialog (offscreen) with a fake SteamGridDB."""
+import json
 import os
 import threading
 import time
@@ -32,9 +33,11 @@ def settle(dlg=None):
 
 def make(tmp_path, game, handler=None, running=False):
     seen = []
+    urls = []
 
     def fake(request):
         seen.append(request.url.path)
+        urls.append(str(request.url))
         if handler and (r := handler(request)):
             return r
         path = request.url.path
@@ -51,7 +54,9 @@ def make(tmp_path, game, handler=None, running=False):
     client = sgdb.Client("k", tmp_path / "cache", transport=transport, min_interval=0)
     grid = tmp_path / "grid"
     store = BackupStore(tmp_path / "backups")
-    dlg = ArtBrowser(game, grid, client, httpx.Client(transport=transport), store, lambda: running)
+    dlg = ArtBrowser(game, grid, client, httpx.Client(transport=transport), store, lambda: running,
+                    presets_path=tmp_path / "presets.json")
+    dlg.urls = urls
     settle(dlg)
     return dlg, grid, store, seen
 
@@ -282,3 +287,46 @@ def test_next_enabled_when_server_page_was_full(tmp_path):
             return httpx.Response(200, json={"success": True, "data": assets})
     dlg, *_ = make(tmp_path, Game(620, "Portal 2"), h)
     assert dlg.results.count() == sgdb.PAGE_SIZE - 1 and dlg.next.isEnabled()
+
+
+# --- presets ---
+def pick(dlg, name):
+    combo = dlg.filters[dlg.tabs.currentIndex()].preset
+    combo.setCurrentIndex(combo.findText(name))
+    settle(dlg)
+
+
+def test_preset_changes_request_for_current_tab_only(tmp_path):
+    dlg, _, _, _ = make(tmp_path, Game(620, "Portal 2"))
+    pick(dlg, "Vertical capsules only")
+    assert "dimensions=600x900" in dlg.urls[-1] and "/grids/" in dlg.urls[-1]
+    assert dlg.filters[0].dims.currentText() == "600x900"
+    pick(dlg, "Material")
+    assert "styles=material" in dlg.urls[-1] and "dimensions=600x900%2C342x482" in dlg.urls[-1]  # sizes back to default
+    dlg.tabs.setCurrentIndex(2)  # hero tab: untouched by the capsule tab's preset
+    settle(dlg)
+    assert dlg.filters[2].preset.currentText() == "Custom" and "styles" not in dlg.urls[-1].replace("styles=&", "")
+    pick(dlg, "Blurred heroes")
+    assert "/heroes/" in dlg.urls[-1] and "styles=blurred" in dlg.urls[-1]
+    dlg.tabs.setCurrentIndex(0)  # the capsule tab remembers its preset
+    settle(dlg)
+    assert dlg.filters[0].preset.currentText() == "Material" and dlg.filters[0].style.currentText() == "material"
+
+
+def test_manual_filter_change_shows_custom(tmp_path):
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"))
+    pick(dlg, "Material")
+    dlg.filters[0].nsfw.setChecked(True)
+    settle(dlg)
+    assert dlg.filters[0].preset.currentText() == "Custom"
+    assert "nsfw=any" in dlg.urls[-1]
+
+
+def test_preset_applies_nsfw_and_type(tmp_path):
+    (tmp_path / "presets.json").write_text(json.dumps({"version": 1, "presets": [
+        {"name": "Wild", "arts": ["CAPSULE"], "styles": {}, "dimensions": {}, "types": "animated", "nsfw": True,
+         "humor": False, "installed_only": True}]}))
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"))
+    pick(dlg, "Wild")
+    url = dlg.urls[-1]
+    assert "types=animated" in url and "nsfw=any" in url and "humor=false" in url
