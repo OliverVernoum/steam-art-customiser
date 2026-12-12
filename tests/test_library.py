@@ -26,7 +26,7 @@ def test_old_format(tmp_path):
     extra.mkdir()
     (tmp_path / "steamapps").mkdir()
     (tmp_path / "steamapps" / "libraryfolders.vdf").write_text(
-        f'"LibraryFolders" {{ "TimeNextStatsReport" "1234567" "ContentStatsID" "-99" "1" "{extra}" }}')
+        f'"LibraryFolders" {{ "TimeNextStatsReport" "1234567" "ContentStatsID" "-99" "1" "{str(extra).replace(chr(92), chr(92) * 2)}" }}')  # VDF escapes backslashes, like Steam writes Windows paths
     assert library_folders(tmp_path) == [tmp_path, extra]
 
 
