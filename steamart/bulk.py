@@ -16,9 +16,11 @@ from .artnames import Art
 from .backup import BackupStore
 from .steam.library import Game
 
-# Steam reads PNG/JPEG; asking only for those avoids downloading art we would reject anyway.
+# Static art: plain PNG/JPEG, which Steam reads natively.
 DEFAULT_MIMES = {Art.CAPSULE: ("image/png", "image/jpeg"), Art.WIDE: ("image/png", "image/jpeg"),
                  Art.HERO: ("image/png", "image/jpeg"), Art.LOGO: ("image/png",), Art.ICON: ("image/png",)}
+# Animated art on SteamGridDB is mostly WebP (apply saves it as .png). Icons can't be WebP there.
+ANIMATED_MIMES = {art: (*m, "image/webp") if art is not Art.ICON else m for art, m in DEFAULT_MIMES.items()}
 
 
 @dataclass
@@ -44,7 +46,8 @@ def plan(jobs: list[Job], client: sgdb.Client, filters: dict[Art, dict] | None =
     for i, job in enumerate(jobs):
         if cancelled():
             break
-        options = {"mimes": DEFAULT_MIMES[job.art], **filters.get(job.art, {})}
+        options = {"types": ("static",), **filters.get(job.art, {})}  # default: static only
+        options.setdefault("mimes", (ANIMATED_MIMES if "animated" in options["types"] else DEFAULT_MIMES)[job.art])
         try:
             if job.game.kind == "steam":
                 assets = client.assets(job.art, steam_appid=job.game.appid, **options)

@@ -54,8 +54,7 @@ def filters_for(preset: Preset, art: Art) -> dict:
         out["styles"] = (preset.styles[art],)
     if art in preset.dimensions:
         out["dimensions"] = (preset.dimensions[art],)
-    if preset.types != "both":
-        out["types"] = (preset.types,)
+    out["types"] = sgdb.TYPES if preset.types == "both" else (preset.types,)
     return out
 
 

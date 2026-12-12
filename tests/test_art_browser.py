@@ -330,3 +330,20 @@ def test_preset_applies_nsfw_and_type(tmp_path):
     pick(dlg, "Wild")
     url = dlg.urls[-1]
     assert "types=animated" in url and "nsfw=any" in url and "humor=false" in url
+
+
+def test_animated_type_asks_for_webp_except_icons(tmp_path):
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"))
+    settle(dlg)
+    api = lambda: [u for u in dlg.urls if "/api/v2/" in u][-1]  # noqa: E731  (thumbnail URLs come after)
+    assert "types=static" in api() and "webp" not in api()
+    dlg.filters[0].kind.setCurrentText("Animated")
+    settle(dlg)
+    assert "types=animated" in api() and "mimes=image%2Fpng%2Cimage%2Fjpeg%2Cimage%2Fwebp" in api()
+    dlg.filters[0].kind.setCurrentText("Both")
+    settle(dlg)
+    assert "types=static%2Canimated" in api() and "image%2Fwebp" in api()
+    dlg.tabs.setCurrentIndex(4)
+    dlg.filters[4].kind.setCurrentText("Animated")
+    settle(dlg)
+    assert "/icons/" in api() and "types=animated" in api() and "webp" not in api()

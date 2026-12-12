@@ -300,3 +300,13 @@ def test_week_old_cache_ignored(tmp_path):
     os.utime(cp, (old, old))
     c.thumbnail(GOOD["thumb"])
     assert len(calls) == 2 and cp.stat().st_mtime > old
+
+
+def test_animated_query_params(tmp_path):
+    seen = []
+    c = make(lambda r: seen.append(r.url.params) or ok([dict(GOOD, mime="image/webp")]), tmp_path)
+    got = c.assets(Art.HERO, steam_appid=440, types=("animated",), mimes=("image/png", "image/webp"))
+    assert seen[0]["types"] == "animated" and seen[0]["mimes"] == "image/png,image/webp"
+    assert got[0]["mime"] == "image/webp"
+    with pytest.raises(ValueError):
+        c.assets(Art.HERO, steam_appid=440, types=("animated,static&nsfw=true",))

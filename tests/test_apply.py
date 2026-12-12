@@ -9,6 +9,7 @@ from steamart.apply import (MAX_IMAGE_BYTES, SteamRunningError, UnsupportedImage
                             apply_image, download, sniff)
 from steamart.artnames import Art, existing
 from steamart.backup import BackupStore
+from tests.animated_images import ANIMATED_WEBP, APNG, webp
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"data"
 URL = "https://cdn2.steamgriddb.com/grid/x.png"
@@ -31,6 +32,47 @@ def test_sniff():
     for bad in (b"garbage", b"RIFF\0\0\0\0WEBPVP8 "):
         with pytest.raises(UnsupportedImage):
             sniff(bad)
+
+
+def test_sniff_animated_and_webp():
+    assert sniff(APNG) == ".png"
+    # WebP is saved under a .png name, as SteamGridDB, Steam ROM Manager and SGDBoop do
+    assert sniff(ANIMATED_WEBP) == ".png"
+    assert sniff(webp(b"VP8L", b"\x2f" + b"\x00" * 4)) == ".png"  # static lossless
+    assert sniff(ANIMATED_WEBP + b"\x00") == ".png"  # trailing padding is fine
+
+
+@pytest.mark.parametrize("bad", [
+    b"GIF89a\x01\x00\x01\x00",  # SteamGridDB doesn't take GIFs; Steam support unverified
+    ANIMATED_WEBP[:-1],  # truncated: RIFF size says more than we have
+    ANIMATED_WEBP[:15],
+    b"RIFF" + ANIMATED_WEBP[4:8] + b"AVI " + ANIMATED_WEBP[12:],  # some other RIFF file
+    webp(b"JUNK"),  # not a WebP bitstream chunk
+    b"RIFF\x04\x00\x00\x00WEBPVP8X\x00\x00\x00\x00",  # RIFF size too small
+])
+def test_sniff_refuses_bad_and_unsupported(bad):
+    with pytest.raises(UnsupportedImage):
+        sniff(bad)
+
+
+def test_apply_animated_webp_replaces_other_extensions(tmp_path):
+    grid = tmp_path / "grid"
+    grid.mkdir()
+    (grid / "440p.jpg").write_bytes(b"old jpg")
+    (grid / "440p.webp").write_bytes(b"old webp")
+    store = BackupStore(tmp_path / "b")
+    path = apply_image(grid, 440, Art.CAPSULE, ANIMATED_WEBP, store)
+    assert path == grid / "440p.png" and path.read_bytes() == ANIMATED_WEBP
+    assert [p.name for p in existing(grid, 440, Art.CAPSULE)] == ["440p.png"]
+    assert (tmp_path / "b" / "440" / "440p.jpg").read_bytes() == b"old jpg"
+    assert (tmp_path / "b" / "440" / "440p.webp").read_bytes() == b"old webp"
+    store.revert(grid, 440)
+    assert sorted(p.name for p in grid.iterdir()) == ["440p.jpg", "440p.webp"]
+
+
+def test_apply_apng(tmp_path):
+    path = apply_image(tmp_path / "grid", 440, Art.HERO, APNG, BackupStore(tmp_path / "b"))
+    assert path.name == "440_hero.png" and path.read_bytes() == APNG
 
 
 def test_steam_running_raises_unless_forced(tmp_path):

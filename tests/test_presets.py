@@ -41,7 +41,7 @@ def test_filters_for_each_builtin():
 
 def test_filters_for_flags():
     p = Preset("x", types="both", nsfw=True, humor=False)
-    assert presets.filters_for(p, Art.HERO) == {"nsfw": "any", "humor": "false"}
+    assert presets.filters_for(p, Art.HERO) == {"nsfw": "any", "humor": "false", "types": ("static", "animated")}
 
 
 def test_round_trip_saves_only_user_presets(tmp_path):

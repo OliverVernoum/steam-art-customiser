@@ -132,7 +132,8 @@ def test_filters_only_include_non_default_choices(tmp_path):
     assert f[next(iter(f))] == {"nsfw": "false", "humor": "any", "types": ("static",)}
     dlg.kind.setCurrentText("Both")
     dlg.styles[next(iter(f))].setCurrentIndex(1)
-    assert "types" not in dlg.filters()[next(iter(f))] and "styles" in dlg.filters()[next(iter(f))]
+    both = dlg.filters()[next(iter(f))]
+    assert both["types"] == ("static", "animated") and "styles" in both
 
 
 EVIL = '<a href="steam://x">click</a>'

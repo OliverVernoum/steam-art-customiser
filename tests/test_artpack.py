@@ -8,6 +8,7 @@ from steamart.artnames import Art
 from steamart.artpack import ArtPackError, export_pack, import_pack, match, read_pack
 from steamart.backup import BackupError, BackupStore
 from steamart.steam.library import Game
+from tests.animated_images import ANIMATED_WEBP, APNG
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"png data"
 JPG = b"\xff\xd8\xff\xe0" + b"jpg data"
@@ -47,7 +48,7 @@ def test_round_trip(tmp_path):
     src.mkdir()
     (src / "440p.png").write_bytes(PNG)
     (src / "440_hero.jpg").write_bytes(JPG)
-    (src / "440_icon.webp").write_bytes(WEBP)  # skipped: not PNG/JPEG
+    (src / "440_icon.webp").write_bytes(WEBP)  # skipped: damaged WebP
     (src / "440.png").write_bytes(b"not an image")  # skipped: sniffed, not trusted by name
     (tmp_path / "secret.png").write_bytes(PNG)
     (src / "440_logo.png").symlink_to(tmp_path / "secret.png")  # skipped: links are never followed
@@ -266,3 +267,21 @@ def test_import_cancel_and_unmatched(tmp_path, pack):
     assert import_pack(pack, [(entries[0], None)], grid, store) == []
     assert import_pack(pack, match(entries, [Game(440, "TF2")]), grid, store, cancelled=lambda: True) == []
     assert not grid.exists()
+
+
+def test_round_trip_animated(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "440p.png").write_bytes(ANIMATED_WEBP)  # how apply (and SteamGridDB's tools) store WebP
+    (src / "440_hero.webp").write_bytes(ANIMATED_WEBP)  # a hand-placed .webp is exported as .png too
+    (src / "440_logo.png").write_bytes(APNG)
+    path = tmp_path / "pack.zip"
+    assert export_pack(path, src, [Game(440, "Team Fortress 2")]) == 3
+    with zipfile.ZipFile(path) as zf:
+        assert sorted(zf.namelist()) == ["art/0.png", "art/1.png", "art/2.png", "manifest.json"]
+    grid = tmp_path / "grid"
+    results = import_pack(path, match(read_pack(path), [Game(440, "TF2")]), grid, BackupStore(tmp_path / "b"))
+    assert [err for _, _, err in results] == [None, None, None]
+    assert sorted(p.name for p in grid.iterdir()) == ["440_hero.png", "440_logo.png", "440p.png"]
+    assert (grid / "440p.png").read_bytes() == ANIMATED_WEBP and (grid / "440_logo.png").read_bytes() == APNG
+    assert (grid / "440_hero.png").read_bytes() == ANIMATED_WEBP

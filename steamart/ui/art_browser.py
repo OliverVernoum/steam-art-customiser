@@ -24,8 +24,11 @@ TABS = [("Capsule", Art.CAPSULE, sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS),
         ("Hero", Art.HERO, sgdb.HERO_STYLES, sgdb.HERO_DIMENSIONS),
         ("Logo", Art.LOGO, sgdb.LOGO_STYLES, ()),
         ("Icon", Art.ICON, sgdb.ICON_STYLES, ())]
-# Steam only reads png/jpg (apply refuses webp), so don't offer webp at all.
+# Static art stays plain PNG/JPEG. Animated art is APNG (image/png) or WebP, which apply saves as .png
+# (SteamGridDB's own advice). SteamGridDB icons can't be WebP, so icons never ask for it.
+# Thumbnails show the first frame only.
 MIMES = ("image/png", "image/jpeg")
+ANIMATED_MIMES = (*MIMES, "image/webp")
 
 
 class _Signals(QObject):
@@ -154,7 +157,8 @@ class _Filters(QWidget):
         pick = lambda c: () if c is None or c.currentIndex() == 0 else (c.currentText(),)  # noqa: E731
         kind = self.kind.currentText().lower()
         # "any" = include NSFW too; SteamGridDB's "true" would mean NSFW *only*
-        return dict(styles=pick(self.style), dimensions=pick(self.dims), mimes=MIMES,
+        mimes = MIMES if kind == "static" or self.art is Art.ICON else ANIMATED_MIMES
+        return dict(styles=pick(self.style), dimensions=pick(self.dims), mimes=mimes,
                     types=sgdb.TYPES if kind == "both" else (kind,),
                     nsfw="any" if self.nsfw.isChecked() else "false",
                     humor="any" if self.humor.isChecked() else "false")

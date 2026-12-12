@@ -102,3 +102,17 @@ def test_plan_survives_malformed_entries():
             bulk.Job(Game(2, "B"), Art.CAPSULE)]
     bulk.plan(jobs, Client())
     assert jobs[0].error and jobs[1].error and jobs[2].asset == {"id": 3, "score": 1}
+
+
+def test_plan_asks_for_webp_only_when_animated(setup):
+    client, *_ = setup
+    seen = []
+    real = client.assets
+    client.assets = lambda art, **kw: seen.append((art, kw["types"], kw["mimes"])) or real(art, **kw)
+    jobs = [bulk.Job(Game(620, "Portal 2"), Art.CAPSULE), bulk.Job(Game(620, "Portal 2"), Art.ICON)]
+    bulk.plan(jobs, client)  # no filters: static, PNG/JPEG as before
+    animated = {"types": ("animated",)}
+    bulk.plan(jobs, client, {Art.CAPSULE: animated, Art.ICON: animated})
+    assert seen == [(Art.CAPSULE, ("static",), ("image/png", "image/jpeg")), (Art.ICON, ("static",), ("image/png",)),
+                    (Art.CAPSULE, ("animated",), ("image/png", "image/jpeg", "image/webp")),
+                    (Art.ICON, ("animated",), ("image/png",))]  # SteamGridDB icons are never WebP

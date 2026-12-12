@@ -11,7 +11,7 @@ from steamart import artnames
 from steamart.artnames import Art
 from steamart.backup import BackupStore
 
-MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_IMAGE_BYTES = 48 * 1024 * 1024  # SteamGridDB's own upload limit for grids/heroes (animated art is big)
 
 
 class UnsupportedImage(Exception):
@@ -23,16 +23,21 @@ class SteamRunningError(Exception):
 
 
 def sniff(data: bytes) -> str:
-    """Extension from the image's magic bytes; never trust the URL or the server."""
+    """Extension from the image's magic bytes; never trust the URL or the server.
+
+    PNG covers animated PNG too. WebP (SteamGridDB's animated format) is saved as .png: Steam reads the
+    content but only looks for .png/.jpg names, which is what SteamGridDB, Steam ROM Manager and SGDBoop do.
+    """
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return ".png"
     if data.startswith(b"\xff\xd8\xff"):
         return ".jpg"
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        # Steam reads png/jpg. SRM saves webp under a .png name and it often works,
-        # but we refuse it to be safe.
-        raise UnsupportedImage("WEBP images are not supported, pick a PNG or JPEG")
-    raise UnsupportedImage("not a PNG or JPEG image")
+        riff_size = int.from_bytes(data[4:8], "little")  # bytes after the 8-byte RIFF header
+        if data[12:16] in (b"VP8 ", b"VP8L", b"VP8X") and 12 <= riff_size <= len(data) - 8:
+            return ".png"
+        raise UnsupportedImage("damaged or truncated WebP image")
+    raise UnsupportedImage("not a PNG, JPEG or WebP image")
 
 
 def download(url: str, client: httpx.Client) -> bytes:
@@ -48,7 +53,7 @@ def download(url: str, client: httpx.Client) -> bytes:
         for chunk in response.iter_bytes():
             data += chunk
             if len(data) > MAX_IMAGE_BYTES:
-                raise UnsupportedImage("image is larger than 20 MB")
+                raise UnsupportedImage(f"image is larger than {MAX_IMAGE_BYTES // (1024 * 1024)} MB")
     sniff(data)
     return bytes(data)
 
