@@ -1,17 +1,20 @@
 """ArtBrowser dialog (offscreen) with a fake SteamGridDB."""
 import os
 import threading
+import time
+from datetime import date
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import httpx
 import pytest
-from PySide6.QtCore import QRunnable, QThreadPool
+from PySide6.QtCore import QRunnable, Qt, QThreadPool
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from steamart import sgdb
+from steamart import apply, sgdb
 from steamart.backup import BackupStore
 from steamart.steam.library import Game
+from steamart.ui import art_browser
 from steamart.ui.art_browser import ArtBrowser
 from tests.fakesteam import PNG_1X1
 
@@ -79,7 +82,7 @@ def test_apply_and_revert(tmp_path, monkeypatch):
     settle()
     assert (grid / "620p.png").read_bytes() == PNG_1X1 and got == [1]
     assert dlg.revert_btn.isEnabled()
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    monkeypatch.setattr(QMessageBox, "exec", lambda *a, **k: QMessageBox.Yes)
     dlg.revert_btn.click()
     assert not (grid / "620p.png").exists() and got == [1, 1]
     assert not dlg.revert_btn.isEnabled()
@@ -87,7 +90,7 @@ def test_apply_and_revert(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("answer", [QMessageBox.No, QMessageBox.Yes])
 def test_steam_running_asks_first(tmp_path, monkeypatch, answer):
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: answer)
+    monkeypatch.setattr(QMessageBox, "exec", lambda *a, **k: answer)
     dlg, grid, *_ = make(tmp_path, Game(620, "Portal 2"), running=True)
     dlg.results.setCurrentRow(0)
     dlg.apply_btn.click()
@@ -136,9 +139,146 @@ def test_page_change_drops_old_thumbnails(tmp_path):
     dlg.thumb_pool.setMaxThreadCount(1)
     blocker = _Blocker(release)
     dlg.thumb_pool.start(blocker)  # occupy the only thread
-    dlg._show_assets(dlg.art, [{"id": i, "thumb": f"{CDN}/t/{i}.png"} for i in (1, 2, 3)])
+    dlg._show_assets(dlg.art, [{"id": i, "thumb": f"{CDN}/t/{i}.png"} for i in (1, 2, 3)], 3)
     dlg._load()  # new page request: queued old thumbnails must be cleared
     release.set()
     settle(dlg)
     assert not any(u.endswith(("/t/3.png",)) for u in fetched)  # old page's third thumb never ran
     assert len(fetched) == 2  # only the new page's thumbnails
+
+
+EVIL = '<a href="steam://x">click</a>'
+
+
+def boxes(monkeypatch, answer=QMessageBox.Yes):
+    """Replace QMessageBox.exec: record every box shown and answer it."""
+    shown = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: shown.append((box.textFormat(), box.text())) or answer)
+    return shown
+
+
+def test_remote_text_is_never_rich_text(tmp_path, monkeypatch):
+    def h(r):
+        if r.url.path.startswith("/api/v2/grids/"):
+            asset = {"id": 1, "score": 3, "style": EVIL, "author": {"name": EVIL},
+                     "url": f"{CDN}/g/1.png", "thumb": f"{CDN}/t/1.png"}
+            return httpx.Response(200, json={"success": True, "data": [asset]})
+    dlg, *_ = make(tmp_path, Game(620, EVIL), h)
+    dlg.results.setCurrentRow(0)
+    assert dlg.details.textFormat() == Qt.PlainText and EVIL in dlg.details.text()
+    assert dlg.status.textFormat() == Qt.PlainText
+    assert "steam://" not in dlg.link.text()
+    assert dlg.link.text() == '<a href="https://www.steamgriddb.com/grid/1">View on SteamGridDB</a>'
+    # an odd score straight into _select must also stay out of the link label
+    dlg.results.clear()
+    dlg._show_assets(dlg.art, [{"id": 2, "score": EVIL, "author": EVIL, "thumb": f"{CDN}/t/2.png"}], 1)
+    dlg.results.setCurrentRow(0)
+    assert "steam://" not in dlg.link.text() and "By: unknown" in dlg.details.text()
+    assert dlg.details.textFormat() == Qt.PlainText
+
+    shown = boxes(monkeypatch, QMessageBox.No)
+    dlg.revert_btn.setEnabled(True)
+    dlg.revert_btn.click()
+    assert shown == [(Qt.PlainText, f"Restore the original artwork for {EVIL}?")]
+
+
+def test_apply_error_box_is_plain_text(tmp_path, monkeypatch):
+    shown = boxes(monkeypatch)
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"))
+    monkeypatch.setattr(apply, "download", lambda url, http: (_ for _ in ()).throw(ValueError(EVIL)))
+    dlg.results.setCurrentRow(0)
+    dlg.apply_btn.click()
+    settle()
+    assert shown == [(Qt.PlainText, EVIL)]
+    assert dlg.status.text() == EVIL and dlg.status.textFormat() == Qt.PlainText
+
+
+def test_apply_is_locked_and_uses_the_clicked_asset(tmp_path, monkeypatch):
+    shown = boxes(monkeypatch)
+    gate, downloaded = threading.Event(), []
+
+    def slow_download(url, http):
+        gate.wait(5)
+        downloaded.append(url)
+        return PNG_1X1
+    monkeypatch.setattr(apply, "download", slow_download)
+    running = [True]  # Steam is running only for the first check
+    dlg, grid, *_ = make(tmp_path, Game(620, "Portal 2"))
+    dlg.steam_running = lambda: running.pop() if running else False
+    dlg.results.setCurrentRow(0)
+    dlg.apply_btn.click()
+    assert len(shown) == 1  # asked before anything was downloaded
+    dlg.results.setCurrentRow(1)  # the user clicks another image while the first downloads
+    assert not dlg.apply_btn.isEnabled()
+    dlg.tabs.setCurrentIndex(1)  # changing tabs reloads the results while the apply still runs
+    deadline = time.monotonic() + 5
+    while dlg.results.count() < 2 and time.monotonic() < deadline:
+        app.processEvents()
+    dlg.results.setCurrentRow(1)
+    assert not dlg.apply_btn.isEnabled()
+    gate.set()
+    settle(dlg)
+    assert downloaded == [f"{CDN}/g/1.png"] and len(shown) == 1
+    assert dlg.apply_btn.isEnabled()
+
+
+def test_no_popups_after_close(tmp_path, monkeypatch):
+    shown = boxes(monkeypatch)
+    gate = threading.Event()
+
+    def failing_download(url, http):
+        gate.wait(5)
+        raise ValueError("boom")
+    monkeypatch.setattr(apply, "download", failing_download)
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"))
+    dlg.results.setCurrentRow(0)
+    dlg.apply_btn.click()
+    dlg.reject()
+    gate.set()
+    settle(dlg)
+    assert shown == [] and dlg.status.text() == "Applying…"
+
+
+def test_odd_search_results_do_not_break_the_dialog(tmp_path, monkeypatch):
+    class WindowsDate:  # Windows raises OSError for negative timestamps
+        @staticmethod
+        def fromtimestamp(t):
+            if t < 0:
+                raise OSError(22, "Invalid argument")
+            return date.fromtimestamp(t)
+    monkeypatch.setattr(art_browser, "date", WindowsDate)
+    data = [{"id": 1, "name": "Neg", "release_date": -5}, {"id": 2, "name": "Huge", "release_date": 10**30},
+            {"id": 3, "name": "Str", "release_date": "x"}, "junk", {"name": "no id"},
+            {"id": 4, "name": "Old", "release_date": 400 * 86400}]
+    dlg, *_ = make(tmp_path, Game(3001019365, "Emu", kind="shortcut"))
+    dlg.match.clear()
+    dlg._on_search(data)  # straight in: the slot must cope even if the client's cleaning changes
+    settle(dlg)
+    assert [dlg.match.itemText(i) for i in range(dlg.match.count())] == ["Neg", "Huge", "Str", "Old (1971)"]
+    assert not dlg.match.signalsBlocked()
+    assert dlg.results.count() == 2
+
+
+def test_damaged_backups_do_not_crash(tmp_path, monkeypatch):
+    def damaged(self):
+        raise OSError("backup manifest is damaged")
+    monkeypatch.setattr(BackupStore, "games", damaged)
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"))
+    assert not dlg.revert_btn.isEnabled()
+
+
+def test_allow_nsfw_includes_both(tmp_path):
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"))
+    assert dlg.filters[0].query()["nsfw"] == "false"
+    dlg.filters[0].nsfw.setChecked(True)
+    assert dlg.filters[0].query()["nsfw"] == "any"  # "true" would be NSFW only
+
+
+def test_next_enabled_when_server_page_was_full(tmp_path):
+    def h(r):  # a full page where one entry is invalid and gets filtered out
+        if r.url.path.startswith("/api/v2/grids/"):
+            assets = [{"id": i, "score": 1, "url": f"{CDN}/g/{i}.png", "thumb": f"{CDN}/t/{i}.png"}
+                      for i in range(1, sgdb.PAGE_SIZE)] + [{"id": "bad"}]
+            return httpx.Response(200, json={"success": True, "data": assets})
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), h)
+    assert dlg.results.count() == sgdb.PAGE_SIZE - 1 and dlg.next.isEnabled()

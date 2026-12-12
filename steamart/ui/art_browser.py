@@ -3,6 +3,7 @@
 Every network call runs in a worker thread (QThreadPool) so the window never freezes.
 Results come back through Qt signals, which are delivered on the UI thread.
 """
+import html
 from datetime import date
 from pathlib import Path
 from typing import Callable
@@ -18,7 +19,6 @@ from steamart.artnames import Art
 from steamart.backup import BackupStore
 from steamart.steam.library import Game
 
-PAGE_SIZE = 50  # SteamGridDB returns up to 50 results per page
 TABS = [("Capsule", Art.CAPSULE, sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS),
         ("Wide", Art.WIDE, sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS),
         ("Hero", Art.HERO, sgdb.HERO_STYLES, sgdb.HERO_DIMENSIONS),
@@ -54,6 +54,29 @@ class _Task(QRunnable):
             outcome[0].emit(self.token, self.kind, outcome[1])
         except RuntimeError:  # the window was closed while we worked: nobody to tell
             pass
+
+
+def _box(parent, icon, title, text, buttons):
+    box = QMessageBox(icon, title, text, buttons, parent)
+    box.setTextFormat(Qt.PlainText)  # game names and errors come from the network or disk: never render them as HTML
+    return box
+
+
+def ask(parent, title, text) -> bool:
+    """Yes/No question shown as plain text."""
+    return _box(parent, QMessageBox.Question, title, text, QMessageBox.Yes | QMessageBox.No).exec() == QMessageBox.Yes
+
+
+def warn(parent, title, text):
+    """Warning shown as plain text."""
+    _box(parent, QMessageBox.Warning, title, text, QMessageBox.Ok).exec()
+
+
+def _year(stamp) -> str:
+    try:
+        return f" ({date.fromtimestamp(stamp).year})"
+    except (TypeError, OSError, OverflowError, ValueError):  # missing or odd dates; Windows rejects negative ones
+        return ""
 
 
 def describe(exc: Exception) -> str:
@@ -104,9 +127,11 @@ class _Filters(QWidget):
     def query(self) -> dict:
         pick = lambda c: () if c is None or c.currentIndex() == 0 else (c.currentText(),)  # noqa: E731
         kind = self.kind.currentText().lower()
+        # "any" = include NSFW too; SteamGridDB's "true" would mean NSFW *only*
         return dict(styles=pick(self.style), dimensions=pick(self.dims), mimes=MIMES,
                     types=sgdb.TYPES if kind == "both" else (kind,),
-                    nsfw="true" if self.nsfw.isChecked() else "false", humor="any" if self.humor.isChecked() else "false")
+                    nsfw="any" if self.nsfw.isChecked() else "false",
+                    humor="any" if self.humor.isChecked() else "false")
 
 
 class ArtBrowser(QDialog):
@@ -119,12 +144,14 @@ class ArtBrowser(QDialog):
         self.store, self.steam_running = store, steam_running
         self.pool = QThreadPool.globalInstance()
         # Own pool for thumbnails so ~50 downloads never queue ahead of search/assets/apply tasks.
-        self.thumb_pool = QThreadPool()
+        self.thumb_pool = QThreadPool(self)  # parented so it goes away with the dialog
         self.thumb_pool.setMaxThreadCount(6)
         self.page = 0
         self._token = 0  # bumped on every load; results from older loads are ignored
         self._pix: dict[int, QPixmap] = {}
-        self._game_id = None  # SteamGridDB id, only needed for shortcuts
+        self._applying = False  # Apply stays disabled until the running apply reports back
+        self._closed = False  # results that arrive after the window closed are ignored
+        self.art = TABS[0][1]
         self.setWindowTitle(f"Artwork — {game.name}")
         self.resize(900, 650)
         self._build()
@@ -190,8 +217,10 @@ class ArtBrowser(QDialog):
         self.preview.setFrameShape(QLabel.Box)
         info = QVBoxLayout()
         self.details = QLabel("")
+        self.details.setTextFormat(Qt.PlainText)  # author/style come from SteamGridDB users: show them literally
         self.details.setAccessibleName("Artwork details")
         self.link = QLabel("")
+        self.link.setTextFormat(Qt.RichText)  # only ever holds our own link, built in _select
         self.link.setOpenExternalLinks(True)  # SteamGridDB requires attribution
         self.link.setAccessibleName("View on SteamGridDB link")
         info.addWidget(self.details)
@@ -205,11 +234,12 @@ class ArtBrowser(QDialog):
         self.apply_btn = QPushButton("Apply")
         self.apply_btn.setAccessibleName("Apply selected artwork")
         self.apply_btn.setEnabled(False)
-        self.apply_btn.clicked.connect(lambda: self._apply(force=False))
+        self.apply_btn.clicked.connect(self._apply)
         self.revert_btn = QPushButton("Revert this game")
         self.revert_btn.setAccessibleName("Revert this game to its original artwork")
         self.revert_btn.clicked.connect(self._revert)
         self.status = QLabel("")
+        self.status.setTextFormat(Qt.PlainText)  # error text can quote server data
         self.status.setAccessibleName("Status")
         self.status.setWordWrap(True)
         buttons.addWidget(self.apply_btn)
@@ -252,10 +282,14 @@ class ArtBrowser(QDialog):
         self.page_label.setText(f"Page {self.page + 1}")
         self._status("Loading…")
         page = self.page
-        self._run(lambda: (art, self.client.assets(art, **ids, **query, page=page)), token, "assets",
+        self._run(lambda: (art, *self.client.assets_page(art, **ids, **query, page=page)), token, "assets",
                   lambda: token == self._token)
 
     def _on_done(self, token, kind, result):
+        if self._closed:  # no popups after close, but the main window still needs to show applied art
+            if kind == "apply":
+                self.applied.emit()
+            return
         if kind == "search":
             return self._on_search(result)
         if kind == "apply":
@@ -268,6 +302,8 @@ class ArtBrowser(QDialog):
             self._set_thumb(*result)
 
     def _on_failed(self, token, kind, exc):
+        if self._closed:
+            return
         if kind == "apply":
             return self._apply_failed(exc)
         if kind == "thumb" or token != self._token:
@@ -277,20 +313,21 @@ class ArtBrowser(QDialog):
 
     def _on_search(self, games):
         self.match.blockSignals(True)
-        for g in games if isinstance(games, list) else []:
-            year = g.get("release_date")
-            year = f" ({date.fromtimestamp(year).year})" if isinstance(year, int) else ""
-            self.match.addItem(f"{g.get('name', '?')}{year}", g.get("id"))
-        self.match.blockSignals(False)
+        try:  # finally: a bad entry must never leave the combo box deaf to the user
+            for g in games if isinstance(games, list) else []:
+                if isinstance(g, dict) and isinstance(g.get("id"), int):
+                    self.match.addItem(f"{g.get('name', '?')}{_year(g.get('release_date'))}", g["id"])
+        finally:
+            self.match.blockSignals(False)
         if self.match.count():
             self._load(reset=True)
         else:
             self._status("No artwork matches these filters.")
 
-    def _show_assets(self, art, assets):
+    def _show_assets(self, art, assets, raw_count):
         self.art = art
         self.prev.setEnabled(self.page > 0)
-        self.next.setEnabled(len(assets) >= PAGE_SIZE)
+        self.next.setEnabled(raw_count >= sgdb.PAGE_SIZE)  # raw count: filtered-out entries still fill a page
         if not assets:
             self._status("No artwork matches these filters.")
             return
@@ -319,59 +356,69 @@ class ArtBrowser(QDialog):
     # --- preview ---
     def _select(self, item, _previous=None):
         asset = item.data(Qt.UserRole) if item else None
-        self.apply_btn.setEnabled(asset is not None)
-        if asset is None:
+        self.apply_btn.setEnabled(isinstance(asset, dict) and not self._applying)
+        if not isinstance(asset, dict):
             return
-        pix = self._pix.get(asset["id"])
+        pix = self._pix.get(asset.get("id"))
         if pix:
             self.preview.setPixmap(pix.scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
         else:
             self.preview.setText("Loading…")
-        author = (asset.get("author") or {}).get("name", "unknown")
+        author = asset.get("author")
+        author = (author.get("name") if isinstance(author, dict) else None) or "unknown"
         self.details.setText(f"Size: {asset.get('width', '?')}x{asset.get('height', '?')}\n"
                              f"Style: {asset.get('style', '?')}\nScore: {asset.get('score', 0)}\nBy: {author}")
-        self.link.setText(f'<a href="{sgdb.asset_page(self.art, asset["id"])}">View on SteamGridDB</a>')
+        asset_id = asset.get("id")
+        if isinstance(asset_id, int) and not isinstance(asset_id, bool):
+            # Only our own URL with an int id goes into this clickable label; escape it anyway.
+            url = html.escape(sgdb.asset_page(self.art, asset_id), quote=True)
+            self.link.setText(f'<a href="{url}">View on SteamGridDB</a>')
+        else:
+            self.link.clear()
 
     # --- apply / revert ---
-    def _apply(self, force):
+    def _apply(self):
         item = self.results.currentItem()
-        if not item:
+        if self._applying or not item:
             return
-        asset, art = item.data(Qt.UserRole), self.art
+        asset, art = item.data(Qt.UserRole), self.art  # captured now: the user may click another image meanwhile
+        # Ask before downloading, so the image is downloaded once and is the one the user clicked.
+        if self.steam_running() and not ask(self, "Steam is running", "Steam is running. Changes may not show "
+                                            "until Steam restarts. Apply anyway?"):
+            return self._status("Not applied.")
 
         def work():
             data = apply.download(asset["url"], self.http)
-            apply.apply_image(self.grid, self.game.appid, art, data, self.store, self.steam_running, force)
+            # force: Steam was checked (and the user agreed) above; don't ask twice
+            apply.apply_image(self.grid, self.game.appid, art, data, self.store, self.steam_running, force=True)
             return art
 
+        self._applying = True
         self.apply_btn.setEnabled(False)
         self._status("Applying…")
         self._run(work, None, "apply")
 
-    def _on_applied(self, art):
+    def _apply_finished(self):
+        self._applying = False
         self.apply_btn.setEnabled(self.results.currentItem() is not None)
+
+    def _on_applied(self, art):
+        self._apply_finished()
         self._status(f"Applied new {art.name.lower()} art.")
         self._refresh_revert()
         self.applied.emit()
 
     def _apply_failed(self, exc):
-        self.apply_btn.setEnabled(self.results.currentItem() is not None)
-        if isinstance(exc, apply.SteamRunningError):
-            ask = QMessageBox.question(self, "Steam is running",
-                                       "Steam is running. Changes may not show until Steam restarts. Apply anyway?")
-            if ask == QMessageBox.Yes:
-                return self._apply(force=True)
-            return self._status("Not applied.")
+        self._apply_finished()
         self._status(describe(exc))
-        QMessageBox.warning(self, "Couldn't apply artwork", describe(exc))
+        warn(self, "Couldn't apply artwork", describe(exc))
 
     def _revert(self):
-        ask = QMessageBox.question(self, "Revert this game", f"Restore the original artwork for {self.game.name}?")
-        if ask != QMessageBox.Yes:
+        if not ask(self, "Revert this game", f"Restore the original artwork for {self.game.name}?"):
             return
         try:
             self.store.revert(self.grid, self.game.appid)
-        except OSError as exc:
+        except OSError as exc:  # includes backup.BackupError (damaged manifest)
             self._status(f"Revert failed: {exc}")
             return
         self._status("Reverted to the original artwork.")
@@ -379,4 +426,15 @@ class ArtBrowser(QDialog):
         self.applied.emit()
 
     def _refresh_revert(self):
-        self.revert_btn.setEnabled(self.game.appid in self.store.games())
+        try:
+            self.revert_btn.setEnabled(self.game.appid in self.store.games())
+        except OSError as exc:  # backup.BackupError: a damaged manifest must not crash the dialog
+            self.revert_btn.setEnabled(False)
+            self._status(f"Backups unreadable: {exc}")
+
+    # --- closing ---
+    def done(self, result):
+        # accept, reject, Esc and the close button all end up here
+        self._closed = True
+        self.thumb_pool.clear()  # queued thumbnails are no longer wanted
+        super().done(result)

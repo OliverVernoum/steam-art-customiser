@@ -62,8 +62,8 @@ def plan(jobs: list[Job], client: sgdb.Client, filters: dict[Art, dict] | None =
                 job.error = "no art matches the filters"
         except sgdb.InvalidKeyError:
             raise  # every later request would fail too: stop and tell the user
-        except sgdb.SGDBError as e:
-            job.error = str(e)
+        except (sgdb.SGDBError, TypeError, KeyError, ValueError) as e:  # one malformed entry must not stop the plan
+            job.error = str(e) or type(e).__name__
         finally:
             progress(i + 1, len(jobs))
     return jobs
@@ -73,17 +73,21 @@ def run(jobs: list[Job], http: httpx.Client, grid: Path, store: BackupStore,
         cancelled: Callable[[], bool] = lambda: False,
         progress: Callable[[int, int], None] = lambda done, total: None,
         steam_running: Callable[[], bool] = lambda: False) -> list[Job]:
-    """Apply every planned job. One failure is recorded on its job and the batch carries on."""
+    """Apply every planned job. One failure is recorded on its job and the batch carries on.
+
+    Raises SteamRunningError before any download if steam_running() is true; the UI asks the user and
+    calls run() again with steam_running=lambda: False (done jobs are skipped).
+    """
     todo = [j for j in jobs if j.asset and not j.done]
+    if todo and steam_running():  # ask once, before anything is downloaded
+        raise apply.SteamRunningError("Steam is running and may not pick up the new art")
     for i, job in enumerate(todo):
         if cancelled():
             break
         try:
             data = apply.download(job.asset["url"], http)
-            apply.apply_image(grid, job.game.appid, job.art, data, store, steam_running=steam_running)
+            apply.apply_image(grid, job.game.appid, job.art, data, store, force=True)  # Steam was checked above
             job.done = True
-        except apply.SteamRunningError:
-            raise  # the UI asks the user to close Steam, then calls run() again (done jobs are skipped)
         except Exception as e:  # network, bad image, disk: record and continue with the next game
             job.error = f"{type(e).__name__}: {e}"
         finally:

@@ -74,3 +74,31 @@ def test_invalid_key_stops_plan(tmp_path):
     client = sgdb.Client("bad", tmp_path, transport=transport, min_interval=0)
     with pytest.raises(sgdb.InvalidKeyError):
         bulk.plan([bulk.Job(Game(400, "Portal"), Art.CAPSULE)], client)
+
+
+def test_steam_running_checked_before_any_download(setup):
+    client, http, grid, store = setup
+    downloads = []
+    http = httpx.Client(transport=httpx.MockTransport(lambda r: downloads.append(r) or fake_sgdb(r)))
+    jobs = bulk.plan(bulk.missing([Game(400, "Portal"), Game(401, "X")], grid, [Art.CAPSULE]), client)
+    with pytest.raises(apply.SteamRunningError):
+        bulk.run(jobs, http, grid, store, steam_running=lambda: True)
+    assert downloads == []
+    bulk.run(jobs, http, grid, store, steam_running=lambda: False)  # the user said "apply anyway"
+    assert len(downloads) == 2 and all(j.done for j in jobs)
+
+
+def test_plan_survives_malformed_entries():
+    class Client:
+        def assets(self, art, steam_appid, **kw):
+            if steam_appid == 1:
+                return [{"id": 1, "score": "high"}, {"id": 2, "score": 3}]  # mixed types: top() raises TypeError
+            return [{"id": 3, "score": 1}]
+
+        def search(self, name):
+            return [{"name": "no id"}]  # KeyError
+
+    jobs = [bulk.Job(Game(1, "A"), Art.CAPSULE), bulk.Job(Game(9, "S", kind="shortcut"), Art.CAPSULE),
+            bulk.Job(Game(2, "B"), Art.CAPSULE)]
+    bulk.plan(jobs, Client())
+    assert jobs[0].error and jobs[1].error and jobs[2].asset == {"id": 3, "score": 1}
