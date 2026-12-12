@@ -569,7 +569,7 @@ def test_unusable_thumbnail_says_no_preview(tmp_path, response):
 
 
 def test_media_unavailable_backend_means_no_video(monkeypatch):
-    QtMultimedia = pytest.importorskip("PySide6.QtMultimedia")
+    QtMultimedia = pytest.importorskip("PySide6.QtMultimedia", exc_type=ImportError)  # e.g. libva missing on Linux
     art_browser._media.cache_clear()
     monkeypatch.setattr(QtMultimedia.QMediaPlayer, "isAvailable", lambda self: False)
     try:

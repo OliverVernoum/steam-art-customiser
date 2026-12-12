@@ -1,5 +1,6 @@
 """Animated grid tiles: only tiles in view download, at most MAX_PLAYING play, everything stops on leave."""
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -87,7 +88,7 @@ def test_player_cap_and_poster_for_every_tile_in_view(tmp_path, fake_media):
     assert list(dlg._tile_players) == visible[:MAX]  # then the first ones keep playing
     log = next(iter(dlg._tile_players.values()))[0].log
     assert ("loops", -1) in log and "audio" not in log and log[-1] == "play"  # looping, silent
-    assert dlg._tile_players[visible[0]][0].log[-2][1].startswith(str(tmp_path / "cache"))  # the cached file
+    assert Path(dlg._tile_players[visible[0]][0].log[-2][1]).is_relative_to(tmp_path / "cache")  # the cached file
 
 
 def test_scrolling_stops_and_starts_players(tmp_path, fake_media):
