@@ -2,7 +2,7 @@
 import zlib
 from pathlib import Path
 
-from steamart.steam.library import Game
+from steamart.steam.library import MAX_NAME, Game
 from steamart.steam.vdf import VDFError, load_binary
 
 
@@ -42,5 +42,6 @@ def read_shortcuts(account_path: Path) -> list[Game]:
         appid = to_unsigned(stored) if isinstance(stored, int) else shortcut_id(exe, name)
         if appid == 0:
             continue
-        games.append(Game(appid=appid, name=name, kind="shortcut", installed=True))
+        games.append(Game(appid=appid, name=name[:MAX_NAME],  # id above uses the full name, as Steam does
+                           kind="shortcut", installed=True))
     return games

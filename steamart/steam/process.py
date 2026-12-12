@@ -51,6 +51,9 @@ def wait_for_exit(timeout: float = 30, poll: float = 0.5, now=time.monotonic, sl
 
 
 def restart_steam() -> bool:
+    if not steam_running():
+        start_steam()  # nothing to stop, and steam://exit would do nothing
+        return True
     shutdown_steam()
     if not wait_for_exit():
         return False

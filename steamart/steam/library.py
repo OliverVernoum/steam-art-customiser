@@ -6,6 +6,9 @@ from . import vdf
 from .paths import is_id
 
 
+MAX_NAME = 300  # real names are short; a huge one only bloats the UI
+
+
 @dataclass
 class Game:
     appid: int  # short 32-bit id, the one used in grid/ filenames
@@ -26,6 +29,8 @@ def library_folders(steam: Path) -> list[Path]:
         raw = entry.get("path") if isinstance(entry, dict) else entry
         if not isinstance(raw, str) or not raw:
             continue
+        if raw.startswith(("\\\\", "//")):
+            continue  # UNC path: touching it on Windows can leak the user's NTLM hash to a remote host
         path = Path(raw)
         # Absolute-only also skips old-format number fields like "ContentStatsID".
         if path.is_absolute() and path.is_dir() and path.resolve() not in {f.resolve() for f in folders}:
@@ -44,5 +49,5 @@ def installed_games(steam: Path) -> list[Game]:
             appid = state.get("appid", "") if isinstance(state, dict) else ""
             if isinstance(appid, str) and is_id(appid) and 0 < int(appid) <= 0xFFFFFFFF:
                 name = state.get("name") if isinstance(state.get("name"), str) else ""
-                games[int(appid)] = Game(int(appid), name or f"App {appid}", installed=True)
+                games[int(appid)] = Game(int(appid), name[:MAX_NAME] or f"App {appid}", installed=True)
     return sorted(games.values(), key=lambda g: g.name.lower())

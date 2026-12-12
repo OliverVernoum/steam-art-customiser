@@ -49,3 +49,9 @@ def test_binary_truncated():
         vdf.loads_binary(b"\x00shortcuts\x00\x01a\x00b\x00")
     with pytest.raises(VDFError):
         vdf.loads_binary(b"\x02appid\x00\x01\x00")
+
+
+def test_bom_file(tmp_path):
+    f = tmp_path / "a.vdf"
+    f.write_bytes(b"\xef\xbb\xbf" + b'"a" { "b" "c" }')
+    assert vdf.load(f) == {"a": {"b": "c"}}  # a BOM must not break the first key

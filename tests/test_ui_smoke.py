@@ -260,16 +260,29 @@ def test_revert_all_yes_and_no(app, tmp_path, monkeypatch):
     assert w.statusBar().currentMessage() == "Reverted 1 games"
 
 
+def _plain_boxes(monkeypatch):
+    """Capture (text, textFormat) of every QMessageBox run via exec instead of showing it."""
+    seen = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: seen.append((self.text(), self.textFormat())) or 0)
+    return seen
+
+
 def test_revert_all_oserror_warns(app, tmp_path, monkeypatch):
     w, grid = _window_with_applied_art(tmp_path, monkeypatch)
-    seen = _msgs(monkeypatch, QMessageBox.Yes)
+    _msgs(monkeypatch, QMessageBox.Yes)
+    boxes = _plain_boxes(monkeypatch)
 
     def boom(grid):
-        raise OSError("disk full")
+        try:
+            from steamart.backup import BackupError  # another change adds it; it is an OSError
+        except ImportError:
+            BackupError = OSError
+        raise BackupError("<b>disk full</b>")
 
     monkeypatch.setattr(w._store(), "revert_all", boom)
     w.revert_all()
-    assert "disk full" in seen["warn"][0]
+    assert "<b>disk full</b>" in boxes[0][0]
+    assert boxes[0][1] == Qt.PlainText  # error text may come from file names
 
 
 def test_refresh_owned_uses_force(app, tmp_path, monkeypatch, mem_keyring):
@@ -288,3 +301,96 @@ def test_refresh_owned_uses_force(app, tmp_path, monkeypatch, mem_keyring):
     w.refresh_action.trigger()
     _settle(app)
     assert [f for _, f in calls] == [False, True] and calls[0][0].name == "owned"
+
+
+def test_account_switch_does_not_force_refresh(app, tmp_path, monkeypatch, mem_keyring):
+    from steamart import secrets
+    steam = make_fake_steam(tmp_path)
+    (steam / "userdata" / "5").mkdir()
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(steam))
+    secrets.set_key("webkey1", name="steamwebapi")
+    calls = []
+    monkeypatch.setattr("steamart.steam.webapi.owned_games_cached",
+                        lambda key, sid, http, cache_dir, force=False: calls.append(force) or [])
+    w = MainWindow()
+    w.account_box.setCurrentIndex(1)  # index 1 is truthy: it used to land in force=
+    _settle(app)
+    assert calls == [False, False]
+
+
+def test_dialogs_are_freed(app, tmp_path, monkeypatch, mem_keyring):
+    import sys
+    import types
+    from PySide6.QtCore import QObject, Signal
+    from steamart import secrets
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    secrets.set_key("sgdbkey", name="steamgriddb")
+    freed = []
+
+    class Fake(QObject):
+        applied = Signal()
+
+        def __init__(self, *args):
+            super().__init__()
+
+        def exec(self):
+            pass
+
+        def deleteLater(self):
+            freed.append(1)
+
+    monkeypatch.setitem(sys.modules, "steamart.ui.bulk_dialog", types.SimpleNamespace(BulkDialog=Fake))
+    monkeypatch.setitem(sys.modules, "steamart.ui.art_browser", types.SimpleNamespace(ArtBrowser=Fake))
+    w = MainWindow()
+    w.open_bulk()
+    w.open_browser(w.model.games[0])
+    assert len(freed) == 2
+
+
+def test_restart_runs_in_background(app, tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    _msgs(monkeypatch, QMessageBox.Yes)
+    gate, ran_in = threading.Event(), []
+    monkeypatch.setattr("steamart.ui.main_window.process.restart_steam",
+                        lambda: ran_in.append(threading.current_thread()) or gate.wait(5) or True)
+    w = MainWindow()
+    w.restart_steam()  # returns at once even though the worker is still waiting
+    assert not w.restart_action.isEnabled()
+    gate.set()
+    _settle(app)
+    assert w.restart_action.isEnabled() and w.statusBar().currentMessage() == "Steam restarted"
+    assert ran_in[0] is not threading.main_thread()
+
+
+def test_restart_failure_warns_plain(app, tmp_path, monkeypatch):
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    _msgs(monkeypatch, QMessageBox.Yes)
+    boxes = _plain_boxes(monkeypatch)
+    monkeypatch.setattr("steamart.ui.main_window.process.restart_steam", lambda: False)
+    w = MainWindow()
+    w.restart_steam()
+    _settle(app)
+    assert "did not shut down" in boxes[0][0] and w.restart_action.isEnabled()
+
+
+def test_thumbnails_resolved_once_and_cached(app, tmp_path, monkeypatch):
+    from PySide6.QtGui import QPixmapCache
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    calls = []
+    import steamart.ui.main_window as mw
+    real = mw.steam_default
+    monkeypatch.setattr(mw, "steam_default", lambda *a: calls.append(a) or real(*a))
+    QPixmapCache.clear()
+    w = MainWindow()
+    def paint_all():
+        for r in range(w.model.rowCount()):
+            w.model.data(w.model.index(r), Qt.DecorationRole)
+
+    for _ in range(3):
+        paint_all()
+    first = len(calls)
+    assert first and len({c[1] for c in calls}) == first  # once per game, not once per paint
+    w.refresh_art()
+    paint_all()
+    assert len(calls) == 2 * first  # refresh clears the path cache

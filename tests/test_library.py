@@ -28,3 +28,16 @@ def test_old_format(tmp_path):
     (tmp_path / "steamapps" / "libraryfolders.vdf").write_text(
         f'"LibraryFolders" {{ "TimeNextStatsReport" "1234567" "ContentStatsID" "-99" "1" "{extra}" }}')
     assert library_folders(tmp_path) == [tmp_path, extra]
+
+
+def test_skips_unc_paths(tmp_path):
+    (tmp_path / "steamapps").mkdir()
+    (tmp_path / "steamapps" / "libraryfolders.vdf").write_text(
+        '"libraryfolders" { "0" { "path" "\\\\\\\\evil\\\\share" } "1" { "path" "//evil/share" } }')
+    assert library_folders(tmp_path) == [tmp_path]
+
+
+def test_long_name_capped(tmp_path):
+    (tmp_path / "steamapps").mkdir()
+    (tmp_path / "steamapps" / "appmanifest_5.acf").write_text('"AppState" { "appid" "5" "name" "%s" }' % ("x" * 1000))
+    assert len(installed_games(tmp_path)[0].name) == 300

@@ -34,6 +34,7 @@ def _candidates():
         yield home / ".steam" / "steam"
         yield home / ".local" / "share" / "Steam"
         yield home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam"  # Flatpak
+        yield home / "snap" / "steam" / "common" / ".local" / "share" / "Steam"  # Snap
 
 
 def find_steam() -> Path | None:

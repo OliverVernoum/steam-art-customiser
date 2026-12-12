@@ -4,7 +4,7 @@ from pathlib import Path
 import httpx
 from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRunnable, QSize,
                             QSortFilterProxyModel, QStandardPaths, Qt, QThreadPool, Signal)
-from PySide6.QtGui import QAction, QColor, QPixmap, QPixmapCache
+from PySide6.QtGui import QAction, QColor, QImageReader, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QInputDialog, QLabel, QLineEdit,
                                QListView, QMainWindow, QMenu, QMessageBox, QToolBar,
                                QToolButton)
@@ -23,12 +23,32 @@ GRID = QSize(150, 250)  # tall enough for the icon plus two lines of name
 KEY_HINT = "Get a key at steamgriddb.com → Preferences → API"
 WEB_KEY_HINT = ("Optional: lets the app list games you own but haven't installed. "
                 "Get yours at steamcommunity.com/dev/apikey")
+THUMB_CACHE_KB = 100 * 1024  # Qt's default (10 MB) holds only ~100 capsules, so scrolling re-decoded them
 NOT_FOUND = "Steam not found. Install Steam or set STEAMART_STEAM_PATH."
 
 
 class _OwnedSignals(QObject):
     done = Signal(object, object)  # token, games
     failed = Signal(object, object)  # token, exception
+
+
+class _RestartSignals(QObject):
+    done = Signal(bool)  # True if Steam came back
+
+
+class _RestartTask(QRunnable):
+    """Restart Steam off the UI thread: waiting for it to exit can take 30 s."""
+
+    def __init__(self, signals):
+        super().__init__()
+        self.signals = signals
+
+    def run(self):
+        try:
+            ok = process.restart_steam()
+        except OSError:  # e.g. xdg-open missing
+            ok = False
+        self.signals.done.emit(ok)
 
 
 class _OwnedTask(QRunnable):
@@ -52,6 +72,7 @@ class GameModel(QAbstractListModel):
     def __init__(self, steam=None, grid=None, games=()):
         super().__init__()
         self.steam, self.grid, self.games = steam, grid, list(games)
+        self.art_paths = {}  # appid -> art file; resolving it walks the disk, so do it once
         self.refresh_custom()
 
     def refresh_custom(self):
@@ -63,20 +84,31 @@ class GameModel(QAbstractListModel):
     def has_custom(self, row: int) -> bool:
         return self.games[row].appid in self.custom
 
+    def clear_art_cache(self):
+        self.art_paths.clear()
+        QPixmapCache.clear()
+
+    def _art_path(self, appid: int):
+        if appid not in self.art_paths:
+            custom = existing(self.grid, appid, Art.CAPSULE) if self.grid else []
+            self.art_paths[appid] = custom[0] if custom else steam_default(self.steam, appid) if self.steam else None
+        return self.art_paths[appid]
+
     def _pixmap(self, row: int) -> QPixmap:
-        game = self.games[row]
-        custom = existing(self.grid, game.appid, Art.CAPSULE) if self.grid else []
-        path = custom[0] if custom else steam_default(self.steam, game.appid) if self.steam else None
-        key = f"capsule:{path}"  # lazy: only decoded when the view asks, then cached
+        appid = self.games[row].appid
+        key = f"capsule:{self.grid}:{appid}"  # per account, since custom art differs
         pix = QPixmap()
-        if not QPixmapCache.find(key, pix):
-            pix = QPixmap(str(path)) if path else QPixmap()
-            if pix.isNull():
-                pix = QPixmap(ICON)
-                pix.fill(QColor("#555555"))
-            else:
-                pix = pix.scaled(ICON, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            QPixmapCache.insert(key, pix)
+        if QPixmapCache.find(key, pix):  # first: a repaint must not touch the disk
+            return pix
+        path = self._art_path(appid)
+        reader = QImageReader(str(path)) if path else None
+        if reader and reader.size().isValid():
+            reader.setScaledSize(reader.size().scaled(ICON, Qt.KeepAspectRatio))  # decode small, not 600x900
+            pix = QPixmap.fromImage(reader.read())
+        if pix.isNull():
+            pix = QPixmap(ICON)
+            pix.fill(QColor("#555555"))
+        QPixmapCache.insert(key, pix)
         return pix
 
     def data(self, index, role=Qt.DisplayRole):
@@ -127,6 +159,9 @@ class GameFilter(QSortFilterProxyModel):
         return not (self.missing_only and model.has_custom(row))
 
 
+QPixmapCache.setCacheLimit(THUMB_CACHE_KB)
+
+
 class MainWindow(QMainWindow):
     game_activated = Signal(object)
 
@@ -159,7 +194,7 @@ class MainWindow(QMainWindow):
         web_action = QAction("Steam Web API key…", self, triggered=self.ask_web_key)
         web_action.setToolTip(WEB_KEY_HINT)
         bulk_action = QAction("Bulk apply…", self, triggered=self.open_bulk)
-        restart_action = QAction("Restart Steam", self, triggered=self.restart_steam)
+        self.restart_action = QAction("Restart Steam", self, triggered=self.restart_steam)
         settings = QToolButton(text="Settings", popupMode=QToolButton.InstantPopup)
         settings.setMenu(QMenu(settings))
         settings.menu().addActions([key_action, web_action])
@@ -171,11 +206,13 @@ class MainWindow(QMainWindow):
         bar.addAction(bulk_action)
         bar.addAction(revert_action)
         bar.addAction(self.refresh_action)
-        bar.addAction(restart_action)
+        bar.addAction(self.restart_action)
         self.client = self.http = None  # built on first use
         self.stores = {}
         self.pool = QThreadPool.globalInstance()
         self.owned_token = 0  # bumped on every reload so stale results are ignored
+        self.restart_signals = _RestartSignals()
+        self.restart_signals.done.connect(self._restart_done)
         self.owned_signals = _OwnedSignals()
         self.owned_signals.done.connect(self._owned_done)
         self.owned_signals.failed.connect(self._owned_failed)
@@ -206,7 +243,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.view)
         for a in self.accounts:
             self.account_box.addItem(a.name, a)
-        self.account_box.currentIndexChanged.connect(self.reload)
+        self.account_box.currentIndexChanged.connect(lambda _i: self.reload())  # the index would land in force=
         self.search.textChanged.connect(self._refilter)
         self.missing.toggled.connect(self._refilter)
         self.kind_box.currentIndexChanged.connect(self._refilter)
@@ -224,6 +261,7 @@ class MainWindow(QMainWindow):
         acct = self.current_account()
         if not self.steam or not acct:
             return
+        self.model.clear_art_cache()  # art may have changed on disk since last time
         self.model.beginResetModel()
         self.model.steam, self.model.grid = self.steam, acct.grid_dir
         self.model.games = sorted(installed_games(self.steam) + read_shortcuts(acct.path),
@@ -300,8 +338,23 @@ class MainWindow(QMainWindow):
         question = "Restart Steam now? Unsaved Steam state such as downloads will pause."
         if QMessageBox.question(self, "Restart Steam", question) != QMessageBox.Yes:
             return
-        if not process.restart_steam():
-            QMessageBox.warning(self, "Restart Steam", "Steam did not shut down in time.")
+        self.restart_action.setEnabled(False)  # one restart at a time
+        self.statusBar().showMessage("Restarting Steam…")
+        self.pool.start(_RestartTask(self.restart_signals))
+
+    def _restart_done(self, ok: bool):
+        self.restart_action.setEnabled(True)
+        if ok:
+            self.statusBar().showMessage("Steam restarted", 10000)
+        else:
+            self.statusBar().clearMessage()
+            self._warn("Restart Steam", "Steam did not shut down in time.")
+
+    def _warn(self, title: str, text: str):
+        """Warning box whose text is shown literally: it may hold file or network text that looks like HTML."""
+        box = QMessageBox(QMessageBox.Warning, title, text, QMessageBox.Ok, self)
+        box.setTextFormat(Qt.PlainText)
+        box.exec()
 
     def _client(self):
         if self.client is None:
@@ -339,6 +392,7 @@ class MainWindow(QMainWindow):
                             process.steam_running, self)
         dialog.applied.connect(self.refresh_art)
         dialog.exec()
+        dialog.deleteLater()  # parented to this window, so it would otherwise live until exit
 
     def open_bulk(self):
         from .bulk_dialog import BulkDialog  # lazy: separate module, only needed here
@@ -350,6 +404,7 @@ class MainWindow(QMainWindow):
                             setup[1], process.steam_running, self)
         dialog.applied.connect(self.refresh_art)
         dialog.exec()
+        dialog.deleteLater()  # parented to this window, so it would otherwise live until exit
 
     def revert_all(self):
         store = self._store()
@@ -368,13 +423,14 @@ class MainWindow(QMainWindow):
         try:
             store.revert_all(self.current_account().grid_dir)
         except OSError as exc:
-            QMessageBox.warning(self, "Revert all", f"Couldn't restore all the art: {exc}")
+            self._warn("Revert all", f"Couldn't restore all the art: {exc}")  # includes BackupError
+            self.refresh_art()  # some games may have been restored before the error
             return
         self.statusBar().showMessage(f"Reverted {count} games", 10000)
         self.refresh_art()
 
     def refresh_art(self):
-        QPixmapCache.clear()
+        self.model.clear_art_cache()
         self.model.beginResetModel()
         self.model.refresh_custom()
         self.model.endResetModel()

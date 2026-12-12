@@ -34,6 +34,7 @@ def test_wait_for_exit(monkeypatch):
 
 def test_restart(monkeypatch):
     log = []
+    monkeypatch.setattr(process, "steam_running", lambda: True)
     monkeypatch.setattr(process, "shutdown_steam", lambda: log.append("stop"))
     monkeypatch.setattr(process, "start_steam", lambda: log.append("start"))
     monkeypatch.setattr(process, "wait_for_exit", lambda: True)
@@ -41,3 +42,11 @@ def test_restart(monkeypatch):
     monkeypatch.setattr(process, "wait_for_exit", lambda: False)
     log.clear()
     assert not process.restart_steam() and log == ["stop"]
+
+
+def test_restart_when_not_running_just_starts(monkeypatch):
+    log = []
+    monkeypatch.setattr(process, "steam_running", lambda: False)
+    monkeypatch.setattr(process, "shutdown_steam", lambda: log.append("stop"))
+    monkeypatch.setattr(process, "start_steam", lambda: log.append("start"))
+    assert process.restart_steam() and log == ["start"]

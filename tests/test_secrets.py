@@ -1,4 +1,6 @@
 import keyring
+import keyring.backends.fail
+import keyring.backends.null
 import pytest
 from keyring.backend import KeyringBackend
 from keyring.errors import KeyringError
@@ -56,5 +58,33 @@ def test_invalid(restore, bad):
 def test_unavailable(restore):
     keyring.set_keyring(Broken())
     assert secrets.get_key() is None
+    with pytest.raises(secrets.KeychainUnavailable):
+        secrets.set_key("abc")
+
+
+class Plain(Mem):
+    __module__ = "keyrings.alt.file"  # looks like the plaintext-file backend
+
+
+class Low(Mem):
+    priority = 0.5
+
+
+@pytest.mark.parametrize("backend", [Plain, Low, keyring.backends.null.Keyring, keyring.backends.fail.Keyring])
+def test_insecure_backend_refused(restore, backend):
+    keyring.set_keyring(Mem())
+    secrets.set_key("abc")
+    keyring.set_keyring(backend())
+    assert secrets.get_key() is None
+    with pytest.raises(secrets.KeychainUnavailable):
+        secrets.set_key("abc")
+
+
+def test_chainer_with_insecure_member_refused(restore):
+    class Chain(Mem):
+        priority = 10
+        backends = [Mem(), Plain()]
+
+    keyring.set_keyring(Chain())
     with pytest.raises(secrets.KeychainUnavailable):
         secrets.set_key("abc")

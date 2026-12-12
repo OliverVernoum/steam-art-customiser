@@ -50,3 +50,12 @@ def test_missing_and_corrupt(tmp_path):
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "shortcuts.vdf").write_bytes(b"\x00shortcuts\x00\x01garbage")
     assert read_shortcuts(tmp_path) == []
+
+
+def test_long_appname_capped_but_id_uses_full_name(tmp_path):
+    name = "n" * 1000
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "shortcuts.vdf").write_bytes(
+        b"\x00shortcuts\x00\x000\x00" + _s(b"AppName", name.encode()) + _s(b"Exe", EXE.encode()) + b"\x08\x08\x08")
+    g = read_shortcuts(tmp_path)[0]
+    assert len(g.name) == 300 and g.appid == shortcut_id(EXE, name)

@@ -79,3 +79,11 @@ def test_list_accounts(tmp_path):
 def test_list_accounts_no_loginusers(tmp_path):
     (tmp_path / "userdata" / "7").mkdir(parents=True)
     assert [a.id3 for a in paths.list_accounts(tmp_path)] == ["7"]
+
+
+def test_linux_snap(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    snap = tmp_path / "snap" / "steam" / "common" / ".local" / "share" / "Steam"
+    (snap / "steamapps").mkdir(parents=True)
+    assert paths.find_steam() == snap.resolve()

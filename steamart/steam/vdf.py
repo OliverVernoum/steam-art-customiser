@@ -120,7 +120,7 @@ def _read_capped(path: Path) -> bytes:
 
 
 def load(path: Path) -> dict:
-    return loads(_read_capped(path).decode("utf-8", "replace"))
+    return loads(_read_capped(path).decode("utf-8-sig", "replace"))  # -sig drops a BOM
 
 
 def load_binary(path: Path) -> dict:
