@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Callable
 
 import httpx
-from PySide6.QtCore import QBuffer, QByteArray, QObject, QRunnable, QSettings, QSize, Qt, QThreadPool, Signal
+from PySide6.QtCore import (QBuffer, QByteArray, QObject, QRunnable, QSettings, QSize, Qt, QThreadPool, QUrl,
+                            Signal)
 from PySide6.QtGui import QColor, QIcon, QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QFrame, QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget)
@@ -27,11 +28,14 @@ TABS = [("Capsule", Art.CAPSULE, sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS),
         ("Icon", Art.ICON, sgdb.ICON_STYLES, ())]
 # Static art stays plain PNG/JPEG. Animated art is APNG (image/png) or WebP, which apply saves as .png
 # (SteamGridDB's own advice). SteamGridDB icons can't be WebP, so icons never ask for it.
-# Thumbnails show the first frame only. Animated art's thumbnail is a .webm video, so it gets a text tile instead.
+# Thumbnails show the first frame only. Animated art's thumbnail is a .webm video, so it gets a text tile instead;
+# only the selected one is downloaded and played in the preview pane.
 MIMES = ("image/png", "image/jpeg")
 ANIMATED_MIMES = (*MIMES, "image/webp")
 PREVIEW = 220  # preview pane size; thumbnails are decoded no bigger than this
-ANIMATED_TEXT = "Animated — no preview"
+ANIMATED_TEXT = "▶ Animated"  # tile label: the video plays in the preview pane when selected
+VIDEO_LOADING_TEXT = "Loading preview…"
+VIDEO_FAILED_TEXT = "Animated — preview unavailable"
 NO_PREVIEW_TEXT = "No preview"
 BANNER_KEY = "browser/first_load_banner_dismissed"
 BANNER_TEXT = ("First load downloads previews from SteamGridDB — this can take a few seconds. "
@@ -101,6 +105,15 @@ def _decode(data: bytes, box=PREVIEW) -> QImage:
     if size.isValid() and (size.width() > box or size.height() > box):
         reader.setScaledSize(size.scaled(box, box, Qt.KeepAspectRatio))
     return reader.read()  # animated WebP/APNG: frame 0 only
+
+
+def _media():
+    """(QMediaPlayer, QVideoSink), or None when this Qt lacks QtMultimedia. Imported late so the app starts without it."""
+    try:
+        from PySide6.QtMultimedia import QMediaPlayer, QVideoSink
+    except ImportError:
+        return None
+    return QMediaPlayer, QVideoSink
 
 
 def _year(stamp) -> str:
@@ -210,6 +223,9 @@ class ArtBrowser(QDialog):
         self._pix: dict[int, QPixmap] = {}
         self._applying = False  # Apply stays disabled until the running apply reports back
         self._closed = False  # results that arrive after the window closed are ignored
+        self._player = None  # created on the first animated preview
+        self._video_token = 0  # bumped whenever the preview video stops; older downloads are ignored
+        self._video_playing = False
         self.art = TABS[0][1]
         self.setWindowTitle(f"Artwork — {game.name}")
         self.resize(900, 650)
@@ -356,6 +372,7 @@ class ArtBrowser(QDialog):
             return  # still waiting for the search
         self._token += 1
         token = self._token
+        self._stop_video()
         self.thumb_pool.clear()  # drop queued thumbnails of the old page
         index = self.tabs.currentIndex()
         art = TABS[index][1]
@@ -381,6 +398,8 @@ class ArtBrowser(QDialog):
             return self._on_search(result)
         if kind == "apply":
             return self._on_applied(result)
+        if kind == "video":
+            return self._play(result) if token == self._video_token else None
         if token != self._token:
             return  # stale: the user changed filters or page since this was requested
         if kind == "assets":
@@ -393,6 +412,8 @@ class ArtBrowser(QDialog):
             return
         if kind == "apply":
             return self._apply_failed(exc)
+        if kind == "video":
+            return self._video_failed() if token == self._video_token else None
         if kind == "thumb" or token != self._token:
             return  # a bad thumbnail just keeps its placeholder
         self.prev.setEnabled(self.page > 0)
@@ -453,6 +474,7 @@ class ArtBrowser(QDialog):
 
     # --- preview ---
     def _select(self, item, _previous=None):
+        self._stop_video()
         asset = item.data(Qt.UserRole) if item else None
         self.apply_btn.setEnabled(isinstance(asset, dict) and not self._applying)
         if not isinstance(asset, dict):
@@ -460,6 +482,8 @@ class ArtBrowser(QDialog):
         pix = self._pix.get(asset.get("id"))
         if pix:
             self.preview.setPixmap(pix.scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        elif sgdb.is_video(asset.get("thumb")):
+            self._load_video(asset["thumb"])
         else:
             self.preview.setText(item.text())  # the tile's own "Loading…" or why there's no preview
         author = asset.get("author")
@@ -473,6 +497,48 @@ class ArtBrowser(QDialog):
             self.link.setText(f'<a href="{url}">View on SteamGridDB</a>')
         else:
             self.link.clear()
+
+    def _load_video(self, url):
+        if self._ensure_player() is None:
+            return self._video_failed()
+        self.preview.setText(VIDEO_LOADING_TEXT)
+        token = self._video_token
+        self._run(lambda: self.client.preview_video(url), token, "video", lambda: token == self._video_token)
+
+    def _ensure_player(self):
+        if self._player is None and (media := _media()):
+            player_cls, sink_cls = media
+            # No QAudioOutput is ever attached, so previews are always silent.
+            self._player, self._sink = player_cls(self), sink_cls(self)
+            self._player.setVideoSink(self._sink)
+            self._player.setLoops(player_cls.Loops.Infinite)
+            self._player.errorOccurred.connect(lambda *_: self._video_playing and self._video_failed())
+            self._sink.videoFrameChanged.connect(self._on_frame)
+        return self._player
+
+    def _play(self, path):
+        self._video_playing = True
+        self._player.setSource(QUrl.fromLocalFile(str(path)))  # the vetted cached file, never the network URL
+        self._player.play()
+
+    def _on_frame(self, frame):
+        if not self._video_playing or not frame.isValid():
+            return
+        image = frame.toImage()
+        if not image.isNull():
+            self.preview.setPixmap(QPixmap.fromImage(image.scaled(self.preview.size(), Qt.KeepAspectRatio,
+                                                                  Qt.SmoothTransformation)))
+
+    def _video_failed(self):
+        self._stop_video()
+        self.preview.setText(VIDEO_FAILED_TEXT)
+
+    def _stop_video(self):
+        self._video_token += 1
+        self._video_playing = False
+        if self._player is not None:
+            self._player.stop()
+            self._player.setSource(QUrl())  # release the file and the decoder
 
     # --- apply / revert ---
     def _apply(self):
@@ -535,4 +601,5 @@ class ArtBrowser(QDialog):
         # accept, reject, Esc and the close button all end up here
         self._closed = True
         self.thumb_pool.clear()  # queued thumbnails are no longer wanted
+        self._stop_video()
         super().done(result)

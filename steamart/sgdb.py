@@ -31,6 +31,7 @@ TYPES = ("static", "animated")
 
 MAX_JSON = 5_000_000
 MAX_IMAGE = 10_000_000
+MAX_VIDEO = 8_000_000  # animated previews are ~2 MB WebM clips
 PAGE_SIZE = 50
 CACHE_MAX_AGE = 7 * 86400  # older cache files are ignored and overwritten on the next write
 _MAX_TEXT = 200
@@ -117,6 +118,10 @@ def _is_webp(b):
     return b[:4] == b"RIFF" and b[8:12] == b"WEBP"
 
 
+def _is_video(b):
+    return b[:4] == b"\x1a\x45\xdf\xa3" or b[4:8] == b"ftyp"  # WebM (EBML) or MP4
+
+
 class Client:
     def __init__(self, api_key, cache_dir: Path, *, transport=None, min_interval=0.5, ttl=86400, max_retries=4,
                  max_thumb_downloads=6):
@@ -167,7 +172,7 @@ class Client:
                     body = b""
                     ctype = r.headers.get("Content-Type", "")
                     if want_type and r.status_code < 400 and not ctype.startswith(want_type):
-                        raise SGDBError("not an image", r.status_code)
+                        raise SGDBError("unexpected content type", r.status_code)
                     if r.status_code < 400 or r.status_code in (401, 403, 404):
                         cap = stream_cap or MAX_JSON
                         for chunk in r.iter_bytes():
@@ -310,3 +315,20 @@ class Client:
             raise SGDBError("unrecognised image data")
         self._write(cp, body)
         return body
+
+    def preview_video(self, url) -> Path:
+        """Animated art's video preview, downloaded to the disk cache. Play the returned file, never the URL."""
+        if not (is_sgdb_url(url) and is_video(url)):
+            raise SGDBError("refusing to fetch that video")
+        cp = self._cache_path("videos", url)
+        cached = self._read(cp)
+        if cached is not None and len(cached) <= MAX_VIDEO and _is_video(cached):
+            return cp
+        with self._thumb_slots:
+            _, body = self._send(url, stream_cap=MAX_VIDEO, paced=False, want_type="video/")
+        if not _is_video(body):
+            raise SGDBError("unrecognised video data")
+        self._write(cp, body)
+        if self._read(cp) != body:  # the cache write is best effort, but the player needs this file
+            raise SGDBError("could not save the video preview")
+        return cp

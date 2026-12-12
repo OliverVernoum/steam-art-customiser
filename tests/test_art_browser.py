@@ -5,12 +5,15 @@ import os
 import threading
 import time
 from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import httpx
 import pytest
-from PySide6.QtCore import QRunnable, Qt, QThreadPool
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
+from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from steamart import apply, sgdb
@@ -397,16 +400,159 @@ def test_thumbnails_come_from_cache_next_time(tmp_path):
     assert dlg._pix[1].width() == art_browser.PREVIEW
 
 
-def test_video_thumbnail_shows_text_without_download(tmp_path):
-    def h(r):
-        if r.url.path.startswith("/api/v2/grids/"):
-            return httpx.Response(200, json={"success": True, "data": [
-                {"id": 1, "score": 1, "url": f"{CDN}/grid/1.webp", "thumb": f"{CDN}/thumb/1.webm"}]})
-    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), h)
-    assert not [u for u in dlg.urls if "/thumb/" in u]
+TINY_WEBM = base64.b64decode(  # 64x32 red VP8 clip, 2 frames
+    "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAIWEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHYTbuMU6uE"
+    "ElTDZ1OsggEeTbuMU6uEHFO7a1OsggIA7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1MYXZmNjAuMTYuMTAwV0GNTGF2ZjYw"
+    "LjE2LjEwMESJiEB5AAAAAAAAFlSua8GuAQAAAAAAADjXgQFzxYj+jDr6rmkeipyBACK1nIN1bmSIgQCGhVZfVlA4g4EBI+ODhAvrwgDgibCBQLqBIJqB"
+    "AhJUw2f8c3OgY8CAZ8iaRaOHRU5DT0RFUkSHjUxhdmY2MC4xNi4xMDBzc9ZjwItjxYj+jDr6rmkeimfIoUWjh0VOQ09ERVJEh5RMYXZjNjAuMzEuMTAy"
+    "IGxpYnZweGfIoUWjiERVUkFUSU9ORIeTMDA6MDA6MDAuNDAwMDAwMDAwAB9DtnXc54EAo8CBAACAUAMAnQEqQAAgAABHCIWFiIWEiAICAnWqA/gD+gIH"
+    "hId82uUA/v1u8//jmTcwxP+Obf/xYTwOKMj/8VEAo5WBAMgAsQEAARAQABgAGFgv9AAIhAAcU7trkbuPs4EAt4r3gQHxggGf8IED")
+
+
+def video_assets(r):
+    """Asset 1 is animated (its thumb is a .webm), asset 2 is static."""
+    if r.url.path.startswith(("/api/v2/grids/", "/api/v2/heroes/")):
+        return httpx.Response(200, json={"success": True, "data": [
+            {"id": 1, "score": 1, "url": f"{CDN}/grid/1.webp", "thumb": f"{CDN}/thumb/1.webm"},
+            {"id": 2, "score": 1, "url": f"{CDN}/g/2.png", "thumb": f"{CDN}/t/2.png"}]})
+    if r.url.path.startswith("/thumb/"):
+        return httpx.Response(200, content=TINY_WEBM, headers={"Content-Type": "video/webm"})
+
+
+class FakeSink(QObject):
+    videoFrameChanged = Signal(object)
+
+
+class FakePlayer(QObject):
+    """Records what the browser asks of QMediaPlayer; real decoding is covered by test_real_webm_plays."""
+    errorOccurred = Signal(object, str)
+    Loops = SimpleNamespace(Infinite=-1)
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.log = []
+
+    def setVideoSink(self, sink):
+        self.sink = sink
+
+    def setAudioOutput(self, out):
+        self.log.append("audio")
+
+    def setLoops(self, n):
+        self.log.append(("loops", n))
+
+    def setSource(self, url):
+        self.log.append(("source", url.toLocalFile()))
+
+    def play(self):
+        self.log.append("play")
+
+    def stop(self):
+        self.log.append("stop")
+
+
+class FakeFrame:
+    def __init__(self, w, h):
+        self.image = QImage(w, h, QImage.Format_RGB32)
+        self.image.fill(QColor("red"))
+
+    def isValid(self):
+        return True
+
+    def toImage(self):
+        return self.image
+
+
+@pytest.fixture
+def fake_media(monkeypatch):
+    monkeypatch.setattr(art_browser, "_media", lambda: (FakePlayer, FakeSink))
+
+
+def videos(dlg):
+    return [u for u in dlg.urls if "/thumb/" in u]
+
+
+def test_video_thumbnail_shows_text_without_download(tmp_path, fake_media):
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), video_assets)
+    assert videos(dlg) == []  # grid tiles never download videos
     assert dlg.results.item(0).text() == art_browser.ANIMATED_TEXT
     dlg.results.setCurrentRow(0)
-    assert dlg.preview.text() == art_browser.ANIMATED_TEXT and dlg.apply_btn.isEnabled()
+    assert dlg.preview.text() == art_browser.VIDEO_LOADING_TEXT and dlg.apply_btn.isEnabled()
+
+
+def test_selecting_animated_art_plays_its_cached_video(tmp_path, fake_media):
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), video_assets)
+    dlg.results.setCurrentRow(0)
+    settle(dlg)
+    assert videos(dlg) == [f"{CDN}/thumb/1.webm"]
+    log = dlg._player.log
+    source = Path(log[-2][1])
+    assert log[-1] == "play" and ("loops", -1) in log and "audio" not in log  # looping, silent
+    assert source.is_relative_to(tmp_path / "cache") and source.read_bytes() == TINY_WEBM  # local file, not the URL
+    dlg._sink.videoFrameChanged.emit(FakeFrame(64, 32))
+    pix = dlg.preview.pixmap()
+    assert (pix.width(), pix.height()) == (art_browser.PREVIEW, art_browser.PREVIEW // 2)  # fits the box, keeps aspect
+
+
+def test_leaving_the_video_stops_it(tmp_path, fake_media):
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), video_assets)
+    for leave in (lambda: dlg.results.setCurrentRow(1), lambda: dlg.tabs.setCurrentIndex(2), dlg.reject):
+        dlg.results.setCurrentRow(0)
+        settle(dlg)
+        assert dlg._player.log[-1] == "play"
+        leave()
+        assert dlg._player.log[-2:] == ["stop", ("source", "")]
+        before = dlg.preview.pixmap().cacheKey() if dlg.preview.pixmap() else None
+        dlg._sink.videoFrameChanged.emit(FakeFrame(64, 32))  # a late frame doesn't come back
+        assert (dlg.preview.pixmap().cacheKey() if dlg.preview.pixmap() else None) == before
+        settle(dlg)
+    assert len(videos(dlg)) == 1  # replays come from the disk cache
+
+
+def test_stale_video_is_not_played(tmp_path, fake_media):
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), video_assets)
+    dlg.results.setCurrentRow(0)
+    dlg.results.setCurrentRow(1)  # before the download reports back
+    settle(dlg)
+    assert "play" not in dlg._player.log
+    assert dlg.preview.pixmap() is not None and not dlg.preview.pixmap().isNull()  # the static thumbnail stays
+
+
+def test_no_multimedia_says_preview_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(art_browser, "_media", lambda: None)
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), video_assets)
+    dlg.results.setCurrentRow(0)
+    settle(dlg)
+    assert dlg.preview.text() == art_browser.VIDEO_FAILED_TEXT and videos(dlg) == []
+
+
+def test_bad_video_says_preview_unavailable(tmp_path, fake_media):
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), lambda r: video_assets(r) if r.url.path.startswith("/api/")
+                   else None)  # the .webm URL answers with a PNG
+    dlg.results.setCurrentRow(0)
+    settle(dlg)
+    assert dlg.preview.text() == art_browser.VIDEO_FAILED_TEXT and "play" not in dlg._player.log
+    dlg2, *_ = make(tmp_path / "b", Game(620, "Portal 2"), video_assets)
+    dlg2.results.setCurrentRow(0)
+    settle(dlg2)
+    dlg2._player.errorOccurred.emit(1, "decoder broke")  # playback errors fall back too
+    assert dlg2.preview.text() == art_browser.VIDEO_FAILED_TEXT and dlg2._player.log[-1] == ("source", "")
+
+
+@pytest.mark.skipif(art_browser._media() is None, reason="QtMultimedia missing")
+def test_real_webm_plays(tmp_path):
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"), video_assets)
+    dlg.results.setCurrentRow(0)
+    settle(dlg)
+    deadline = time.monotonic() + 10
+    while (dlg.preview.pixmap() is None or dlg.preview.pixmap().isNull()) and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    pix = dlg.preview.pixmap()
+    assert pix is not None and (pix.width(), pix.height()) == (art_browser.PREVIEW, art_browser.PREVIEW // 2)
+    assert pix.toImage().pixelColor(50, 50).red() > 200  # the clip is red
+    dlg.reject()
 
 
 @pytest.mark.parametrize("response", [

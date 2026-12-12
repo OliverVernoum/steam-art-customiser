@@ -334,3 +334,47 @@ def test_thumbnail_wrong_type_refused_before_body(tmp_path):
     with pytest.raises(sgdb.SGDBError):
         c.thumbnail(GOOD["thumb"])
     assert read == []
+
+
+WEBM = b"\x1a\x45\xdf\xa3" + b"0" * 40
+VIDEO = "https://cdn2.steamgriddb.com/logo_thumb/abc.webm"
+
+
+def webm_handler(req):
+    return httpx.Response(200, content=WEBM, headers={"Content-Type": "video/webm"})
+
+
+def test_preview_video_is_cached_on_disk(tmp_path):
+    calls = []
+    c = make(lambda r: calls.append(str(r.url)) or webm_handler(r), tmp_path)
+    path = c.preview_video(VIDEO)
+    assert path.read_bytes() == WEBM and path.is_relative_to(tmp_path) and calls == [VIDEO]
+    assert c.preview_video(VIDEO) == path and len(calls) == 1
+    path.write_bytes(b"<html>junk</html>")  # bad cache is refetched, not played
+    assert c.preview_video(VIDEO).read_bytes() == WEBM and len(calls) == 2
+    mp4 = b"\x00\x00\x00\x18ftypisom" + b"0" * 20
+    c2 = make(lambda r: httpx.Response(200, content=mp4, headers={"Content-Type": "video/mp4"}), tmp_path / "b")
+    assert c2.preview_video("https://cdn2.steamgriddb.com/thumb/x.mp4").read_bytes() == mp4
+
+
+def test_preview_video_refuses_other_hosts_and_non_videos(tmp_path):
+    calls = []
+    c = make(lambda r: calls.append(1) or webm_handler(r), tmp_path)
+    for url in ("https://evil.example/a.webm", "http://cdn2.steamgriddb.com/a.webm", GOOD["thumb"], None):
+        with pytest.raises(sgdb.SGDBError):
+            c.preview_video(url)
+    assert calls == []
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(200, content=WEBM, headers={"Content-Type": "text/html"}),
+    httpx.Response(200, content=PNG, headers={"Content-Type": "video/webm"}),
+    httpx.Response(200, content=WEBM + b"0" * sgdb.MAX_VIDEO, headers={"Content-Type": "video/webm"}),
+    httpx.Response(302, headers={"Location": "https://evil.example/a.webm"}),
+    httpx.Response(404),
+])
+def test_preview_video_rejects_bad_responses(tmp_path, response):
+    c = make(lambda r: response, tmp_path)
+    with pytest.raises(sgdb.SGDBError):
+        c.preview_video(VIDEO)
+    assert not (tmp_path / "videos").exists() or not any((tmp_path / "videos").iterdir())
