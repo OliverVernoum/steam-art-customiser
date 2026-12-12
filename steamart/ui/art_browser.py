@@ -47,9 +47,13 @@ class _Task(QRunnable):
         try:
             result = self.fn()
         except Exception as exc:  # shown to the user, never raised in a thread
-            self.signals.failed.emit(self.token, self.kind, exc)
+            outcome = (self.signals.failed, exc)
         else:
-            self.signals.done.emit(self.token, self.kind, result)
+            outcome = (self.signals.done, result)
+        try:
+            outcome[0].emit(self.token, self.kind, outcome[1])
+        except RuntimeError:  # the window was closed while we worked: nobody to tell
+            pass
 
 
 def describe(exc: Exception) -> str:
