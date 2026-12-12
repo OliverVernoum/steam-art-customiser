@@ -1,8 +1,11 @@
 """SteamGridDB API v2 client: rate limited, retrying, disk cached, strict about what it accepts."""
 import hashlib
 import json
+import math
+import os
 import random
 import re
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -28,6 +31,9 @@ TYPES = ("static", "animated")
 
 MAX_JSON = 5_000_000
 MAX_IMAGE = 10_000_000
+PAGE_SIZE = 50
+CACHE_MAX_AGE = 7 * 86400  # older cache files are ignored and overwritten on the next write
+_MAX_TEXT = 200
 _TOKEN = re.compile(r"^[a-z0-9_/.\-]+$")
 _MAGIC = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF8", b"\x00\x00\x01\x00")
 
@@ -55,11 +61,51 @@ def top(assets):
     return max(assets, key=lambda a: a.get("score") or 0, default=None)
 
 
-def _is_sgdb_url(url, host_ok=lambda h: h == "steamgriddb.com" or h.endswith(".steamgriddb.com")):
+def is_sgdb_url(url):
     if not isinstance(url, str):
         return False
     p = urllib.parse.urlsplit(url)
-    return p.scheme == "https" and bool(p.hostname) and host_ok(p.hostname)
+    return p.scheme == "https" and bool(p.hostname) and p.hostname.endswith(".steamgriddb.com")
+
+
+def _int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _text(v, cap=_MAX_TEXT):
+    # Remote text ends up in rich-text labels, so only ever hand on plain, bounded strings.
+    if isinstance(v, list):
+        v = ", ".join(x for x in v if isinstance(x, str))
+    return v[:cap] if isinstance(v, str) else ""
+
+
+def _clean_asset(a):
+    if not (isinstance(a, dict) and _int(a.get("id")) and a["id"] > 0 and is_sgdb_url(a.get("url"))
+            and is_sgdb_url(a.get("thumb"))):
+        return None
+    score = a.get("score")
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+        return None
+    author = a.get("author")
+    out = {"id": a["id"], "url": a["url"], "thumb": a["thumb"], "score": score,
+           "style": _text(a.get("style")), "mime": _text(a.get("mime")), "notes": _text(a.get("notes")),
+           "author": {"name": _text(author.get("name") if isinstance(author, dict) else "", 100)}}
+    for k in ("width", "height"):
+        if _int(a.get(k)):
+            out[k] = a[k]
+    return out
+
+
+def _clean_game(g):
+    if not (isinstance(g, dict) and _int(g.get("id")) and g["id"] > 0 and isinstance(g.get("name"), str)):
+        return None
+    out = {"id": g["id"], "name": g["name"][:300]}
+    ts = g.get("release_date")
+    if _int(ts) and 0 < ts < 4102444800:
+        out["release_date"] = ts
+    if isinstance(g.get("types"), list):
+        out["types"] = [t[:_MAX_TEXT] for t in g["types"] if isinstance(t, str)]
+    return out
 
 
 def _is_webp(b):
@@ -93,11 +139,6 @@ class Client:
 
     def close(self):
         self._http.close()
-
-    def clear_cache(self):
-        for sub in ("api", "thumbs"):
-            for f in (self._dir / sub).glob("*"):
-                f.unlink(missing_ok=True)
 
     # --- low level ---
     def _wait_turn(self):
@@ -137,7 +178,9 @@ class Client:
                 if attempt == self._max_retries:
                     raise SGDBError(f"SteamGridDB error {status}", status)
                 try:
-                    delay = min(float(retry_after), 60)
+                    wait = float(retry_after)  # an HTTP-date or junk raises and keeps the backoff delay
+                    if math.isfinite(wait):
+                        delay = min(max(wait, 0), 60)
                 except (TypeError, ValueError):
                     pass
                 self._sleep(delay)
@@ -149,16 +192,46 @@ class Client:
     def _cache_path(self, sub, *parts):
         return self._dir / sub / hashlib.sha256("|".join(parts).encode()).hexdigest()
 
+    def _read(self, cp):
+        """Bytes of a fresh cache file, else None."""
+        try:
+            if time.time() - cp.stat().st_mtime > CACHE_MAX_AGE:
+                return None
+            return cp.read_bytes()
+        except OSError:
+            return None
+
+    @staticmethod
+    def _write(cp, data: bytes):
+        """Atomic best-effort cache write; never raises and never follows a symlink."""
+        tmp = None
+        try:
+            if cp.is_symlink():
+                return
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=cp.parent)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.replace(tmp, cp)
+        except OSError:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
     def _get(self, path, query=None):
         query = {k: v for k, v in (query or {}).items() if v not in (None, "")}
         cp = self._cache_path("api", path, *(f"{k}={v}" for k, v in sorted(query.items())))
         cp = cp.with_suffix(".json")
-        try:
-            cached = json.loads(cp.read_text())
-            if self._now() - cached["time"] < self._ttl:
-                return cached["data"]
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+        raw = self._read(cp)
+        if raw is not None:
+            try:
+                cached = json.loads(raw)
+                if self._now() - cached["time"] < self._ttl:
+                    return cached["data"]
+            except (ValueError, KeyError, TypeError):
+                pass  # corrupt cache: refetch
         _, body = self._send(BASE + path, query, headers={"Authorization": f"Bearer {self._key}"})
         try:
             doc = json.loads(body)
@@ -167,13 +240,15 @@ class Client:
         if not isinstance(doc, dict) or doc.get("success") is not True:
             raise SGDBError("SteamGridDB reported failure")
         data = doc.get("data")
-        cp.parent.mkdir(parents=True, exist_ok=True)
-        cp.write_text(json.dumps({"time": self._now(), "data": data}))
+        self._write(cp, json.dumps({"time": self._now(), "data": data}).encode())
         return data
 
     # --- API ---
     def search(self, term):
-        return self._get("/search/autocomplete/" + urllib.parse.quote(term, safe=""))
+        data = self._get("/search/autocomplete/" + urllib.parse.quote(term, safe=""))
+        if not isinstance(data, list):
+            raise SGDBError("unexpected data from SteamGridDB")
+        return [g for g in map(_clean_game, data) if g]
 
     def game_by_steam_appid(self, appid):
         return self._get(f"/games/steam/{self._pos(appid)}")
@@ -184,8 +259,12 @@ class Client:
             raise ValueError(f"expected a positive int, got {n!r}")
         return n
 
-    def assets(self, art, *, steam_appid=None, game_id=None, styles=(), dimensions=(), mimes=(), types=(),
-               nsfw="false", humor="any", epilepsy="any", page=0):
+    def assets(self, art, **kw):
+        return self.assets_page(art, **kw)[0]
+
+    def assets_page(self, art, *, steam_appid=None, game_id=None, styles=(), dimensions=(), mimes=(), types=(),
+               nsfw="false", humor="any", epilepsy="any", page=0) -> tuple[list[dict], int]:
+        """(valid assets, raw count): compare the raw count with PAGE_SIZE to know if more pages exist."""
         if (steam_appid is None) == (game_id is None):
             raise ValueError("give exactly one of steam_appid or game_id")
         kind, ident = ("steam", steam_appid) if steam_appid is not None else ("game", game_id)
@@ -204,23 +283,20 @@ class Client:
         data = self._get(f"/{ENDPOINT[art]}/{kind}/{self._pos(ident)}", query)
         if not isinstance(data, list):
             raise SGDBError("unexpected data from SteamGridDB")
-        return [a for a in data if isinstance(a, dict) and isinstance(a.get("id"), int)
-                and not isinstance(a["id"], bool) and _is_sgdb_url(a.get("url")) and _is_sgdb_url(a.get("thumb"))]
+        return [a for a in map(_clean_asset, data) if a], len(data)
 
     def thumbnail(self, url) -> bytes:
-        if not _is_sgdb_url(url, lambda h: h.endswith(".steamgriddb.com")):
+        if not is_sgdb_url(url):
             raise SGDBError("refusing to fetch image from that host")
         cp = self._cache_path("thumbs", url)
-        try:
-            return cp.read_bytes()
-        except OSError:
-            pass
+        cached = self._read(cp)
+        if cached is not None and len(cached) <= MAX_IMAGE and (cached.startswith(_MAGIC) or _is_webp(cached)):
+            return cached
         with self._thumb_slots:
             resp, body = self._send(url, stream_cap=MAX_IMAGE, paced=False)
         if not resp.headers.get("Content-Type", "").startswith("image/"):
             raise SGDBError("not an image")
         if not (body.startswith(_MAGIC) or _is_webp(body)):
             raise SGDBError("unrecognised image data")
-        cp.parent.mkdir(parents=True, exist_ok=True)
-        cp.write_bytes(body)
+        self._write(cp, body)
         return body

@@ -1,3 +1,5 @@
+import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -105,9 +107,6 @@ def test_cache_and_expiry(tmp_path):
     t[0] += 101
     c.search("a")
     assert len(n) == 2
-    c.clear_cache()
-    c.search("a")
-    assert len(n) == 3
 
 
 @pytest.mark.parametrize("resp", [
@@ -205,3 +204,99 @@ def test_thumbnail_cache_hit_skips_network(tmp_path):
     for _ in range(6):  # all slots held: a cache hit must not need one
         c._thumb_slots.acquire()
     assert c.thumbnail(url) == PNG and len(calls) == 1
+
+
+def test_assets_sanitised(tmp_path):
+    evil = dict(GOOD, id=8, style=["a", "<b>x</b>", 5], mime=7, notes=None, author="<h1>x</h1>", width="9", height=40)
+    long = dict(GOOD, id=9, author={"name": "n" * 500}, notes="z" * 999)
+    junk = [dict(GOOD, id=True), dict(GOOD, id=-1), dict(GOOD, id=10, score=True), dict(GOOD, id=11, score=1e999),
+            dict(GOOD, id=12, score="9"), dict(GOOD, id=13, url="https://steamgriddb.com/a.png"), "x", None]
+    body = json.dumps({"success": True, "data": [GOOD, evil, long, *junk]}).encode()  # 1e999 parses to inf
+    c = make(lambda r: httpx.Response(200, content=body), tmp_path)
+    got = c.assets(Art.LOGO, game_id=3)
+    assert [a["id"] for a in got] == [5, 8, 9]
+    e = got[1]
+    assert e["style"] == "a, <b>x</b>" and e["mime"] == "" and e["notes"] == "" and e["author"] == {"name": ""}
+    assert "width" not in e and e["height"] == 40
+    assert len(got[2]["author"]["name"]) == 100 and len(got[2]["notes"]) == 200
+    assert sgdb.top(got)["id"] == 5
+
+
+def test_assets_page_reports_raw_count(tmp_path):
+    c = make(lambda r: ok([GOOD, {"id": "x"}]), tmp_path)
+    assets, raw = c.assets_page(Art.LOGO, game_id=3)
+    assert len(assets) == 1 and raw == 2 and sgdb.PAGE_SIZE == 50
+
+
+def test_search_sanitised(tmp_path):
+    games = [{"id": 1, "name": "A" * 400, "release_date": 1.5e9, "types": ["steam", 3]},
+             {"id": 2, "name": "B", "release_date": 1500000000, "types": ["steam", 3]},
+             {"id": 3, "name": "C", "release_date": 9e12}, {"id": 4, "name": 5}, {"id": 0, "name": "Z"}, "x"]
+    got = make(lambda r: ok(games), tmp_path).search("a")
+    assert [g["id"] for g in got] == [1, 2, 3]
+    assert len(got[0]["name"]) == 300 and "release_date" not in got[0] and "release_date" not in got[2]
+    assert got[1]["release_date"] == 1500000000 and got[1]["types"] == ["steam"]
+
+
+@pytest.mark.parametrize("value,expected", [("-5", 0.0), ("nan", None), ("inf", None), ("soon", None),
+                                            ("Wed, 21 Oct 2037 07:28:00 GMT", None), ("1000", 60.0), ("0", 0.0)])
+def test_retry_after_safe(tmp_path, value, expected):
+    n = []
+
+    def h(req):
+        n.append(1)
+        return httpx.Response(429, headers={"Retry-After": value}) if len(n) == 1 else ok([])
+    c = make(h, tmp_path)
+    assert c.search("x") == []
+    d = c.sleeps[0]
+    assert (d == expected) if expected is not None else (1 <= d < 2)  # backoff 2**0 + jitter
+
+
+def test_cache_write_failure_ignored(tmp_path):
+    (tmp_path / "api").write_text("a file where the cache dir should be")
+    (tmp_path / "thumbs").write_text("same")
+    c = make(png_handler, tmp_path)
+    assert c.thumbnail(GOOD["thumb"]) == PNG
+    c2 = make(lambda r: ok([]), tmp_path)
+    assert c2.search("a") == []
+
+
+def test_cache_refuses_symlink_and_leaves_no_temp(tmp_path):
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    c = make(png_handler, tmp_path / "cache")
+    cp = c._cache_path("thumbs", GOOD["thumb"])
+    cp.parent.mkdir(parents=True)
+    cp.symlink_to(victim)
+    assert c.thumbnail(GOOD["thumb"]) == PNG
+    assert victim.read_text() == "keep"
+    assert [f.name for f in cp.parent.iterdir()] == [cp.name]
+
+
+def test_bad_cache_files_refetched(tmp_path):
+    calls = []
+    c = make(lambda r: calls.append(1) or png_handler(r), tmp_path)
+    cp = c._cache_path("thumbs", GOOD["thumb"])
+    cp.parent.mkdir(parents=True)
+    cp.write_bytes(b"<script>not an image</script>")
+    assert c.thumbnail(GOOD["thumb"]) == PNG and len(calls) == 1
+    assert cp.read_bytes() == PNG
+    cp.write_bytes(PNG + b"0" * sgdb.MAX_IMAGE)
+    assert c.thumbnail(GOOD["thumb"]) == PNG and len(calls) == 2
+
+    api = make(lambda r: ok([]), tmp_path / "api_case")
+    ap = api._cache_path("api", "/search/autocomplete/a").with_suffix(".json")
+    ap.parent.mkdir(parents=True)
+    ap.write_text("{corrupt")
+    assert api.search("a") == []
+
+
+def test_week_old_cache_ignored(tmp_path):
+    calls = []
+    c = make(lambda r: calls.append(1) or png_handler(r), tmp_path)
+    c.thumbnail(GOOD["thumb"])
+    cp = c._cache_path("thumbs", GOOD["thumb"])
+    old = time.time() - sgdb.CACHE_MAX_AGE - 10
+    os.utime(cp, (old, old))
+    c.thumbnail(GOOD["thumb"])
+    assert len(calls) == 2 and cp.stat().st_mtime > old
