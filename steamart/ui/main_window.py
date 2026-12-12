@@ -5,9 +5,9 @@ import httpx
 from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRunnable, QSize,
                             QSortFilterProxyModel, QStandardPaths, Qt, QThreadPool, Signal)
 from PySide6.QtGui import QAction, QColor, QImageReader, QPixmap, QPixmapCache
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QInputDialog, QLabel, QLineEdit,
-                               QListView, QMainWindow, QMenu, QMessageBox, QToolBar,
-                               QToolButton)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QInputDialog, QLabel, QLineEdit,
+                               QListView, QMainWindow, QMenu, QMessageBox, QProgressDialog,
+                               QToolBar, QToolButton)
 
 from .. import secrets, sgdb
 from ..artnames import Art, existing, steam_default
@@ -25,6 +25,10 @@ WEB_KEY_HINT = ("Optional: lets the app list games you own but haven't installed
                 "Get yours at steamcommunity.com/dev/apikey")
 THUMB_CACHE_KB = 100 * 1024  # Qt's default (10 MB) holds only ~100 capsules, so scrolling re-decoded them
 NOT_FOUND = "Steam not found. Install Steam or set STEAMART_STEAM_PATH."
+
+
+class _ExportProgress(QObject):
+    changed = Signal(int, int)  # done, total; emitted by the export worker
 
 
 class _OwnedSignals(QObject):
@@ -175,7 +179,7 @@ class MainWindow(QMainWindow):
         self.account_box = QComboBox()
         self.account_box.setAccessibleName("Account")
         self.search = QLineEdit(placeholderText="Search games")
-        self.search.setMinimumWidth(160)  # the toolbar is busy; keep search usable
+        self.search.setMinimumWidth(100)  # the toolbar is busy; keep search usable
         self.search.setAccessibleName("Search games")
         self.missing = QCheckBox("Missing art")
         self.missing.setAccessibleName("Missing capsule art only")
@@ -202,7 +206,12 @@ class MainWindow(QMainWindow):
         self.refresh_action.setEnabled(False)  # needs a Steam Web API key
         revert_action = QAction("Revert all…", self, triggered=self.revert_all)
         revert_action.setToolTip("Restore the original art for every game the app changed")
+        packs = QToolButton(text="Art packs", popupMode=QToolButton.InstantPopup)
+        packs.setMenu(QMenu(packs))
+        self.export_action = packs.menu().addAction("Export art pack…", self.export_pack)
+        self.import_action = packs.menu().addAction("Import art pack…", self.import_pack)
         bar.addWidget(settings)
+        bar.addWidget(packs)
         bar.addAction(bulk_action)
         bar.addAction(revert_action)
         bar.addAction(self.refresh_action)
@@ -216,6 +225,8 @@ class MainWindow(QMainWindow):
         self.owned_signals = _OwnedSignals()
         self.owned_signals.done.connect(self._owned_done)
         self.owned_signals.failed.connect(self._owned_failed)
+        self.export_progress = _ExportProgress()
+        self.export_progress.changed.connect(self._export_progress)
         self.addToolBar(bar)
 
         self.model = GameModel()
@@ -402,6 +413,49 @@ class MainWindow(QMainWindow):
             return
         dialog = BulkDialog(list(self.model.games), self.current_account().grid_dir, setup[0], self.http,
                             setup[1], process.steam_running, self)
+        dialog.applied.connect(self.refresh_art)
+        dialog.exec()
+        dialog.deleteLater()  # parented to this window, so it would otherwise live until exit
+
+    def export_pack(self):
+        from .. import artpack  # lazy, like the dialogs
+        from .art_browser import _Task
+
+        path, _ = QFileDialog.getSaveFileName(self, "Export art pack", "steamart-pack.zip", "Art pack (*.zip)")
+        if not path:
+            return
+        path = Path(path).with_suffix(".zip")  # the pack is always a zip
+        grid, games = self.current_account().grid_dir, list(self.model.games)
+        self._export_box = QProgressDialog("Exporting art pack…", None, 0, 0, self)  # no cancel button
+        self._export_box.setWindowModality(Qt.WindowModal)
+        self._export_box.setMinimumDuration(0)
+        task = _Task(lambda: artpack.export_pack(path, grid, games, self.export_progress.changed.emit), 0, "export")
+        task.signals.done.connect(self._export_done)  # bound methods, so Qt delivers them on the UI thread
+        task.signals.failed.connect(self._export_failed)
+        self.pool.start(task)
+
+    def _export_progress(self, done, total):
+        self._export_box.setMaximum(total)
+        self._export_box.setValue(done)
+
+    def _export_done(self, _token, _kind, count):
+        self._export_box.close()
+        self.statusBar().showMessage(f"Exported {count} images", 10000)
+
+    def _export_failed(self, _token, _kind, exc):
+        from .art_browser import warn
+
+        self._export_box.close()
+        warn(self, "Export art pack", str(exc))
+
+    def import_pack(self):
+        from .artpack_dialog import ArtPackDialog  # lazy: separate module, only needed here
+
+        path, _ = QFileDialog.getOpenFileName(self, "Import art pack", "", "Art pack (*.zip)")
+        if not path:
+            return
+        dialog = ArtPackDialog(Path(path), self.current_account().grid_dir, self._store(), list(self.model.games),
+                               process.steam_running, self)
         dialog.applied.connect(self.refresh_art)
         dialog.exec()
         dialog.deleteLater()  # parented to this window, so it would otherwise live until exit

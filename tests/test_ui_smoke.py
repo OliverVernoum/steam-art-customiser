@@ -394,3 +394,9 @@ def test_thumbnails_resolved_once_and_cached(app, tmp_path, monkeypatch):
     w.refresh_art()
     paint_all()
     assert len(calls) == 2 * first  # refresh clears the path cache
+
+
+def test_art_packs_menu_in_toolbar(app, tmp_path, monkeypatch):
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    w = MainWindow()
+    assert [a.text() for a in w.export_action.parent().actions()] == ["Export art pack…", "Import art pack…"]
