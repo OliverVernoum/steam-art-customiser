@@ -34,5 +34,7 @@ def set_key(value: str, name: str = "steamgriddb") -> None:
 def delete_key(name: str = "steamgriddb") -> None:
     try:
         keyring.delete_password(SERVICE, name)
+    except keyring.errors.PasswordDeleteError:
+        return  # no key stored: nothing to delete
     except KeyringError as e:
         raise KeychainUnavailable("OS keychain unavailable") from e
