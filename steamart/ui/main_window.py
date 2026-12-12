@@ -16,12 +16,16 @@ class GameModel(QAbstractListModel):
     def __init__(self, steam=None, grid=None, games=()):
         super().__init__()
         self.steam, self.grid, self.games = steam, grid, list(games)
+        self.refresh_custom()
+
+    def refresh_custom(self):
+        self.custom = {g.appid for g in self.games if self.grid and existing(self.grid, g.appid, Art.CAPSULE)}
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.games)
 
     def has_custom(self, row: int) -> bool:
-        return bool(self.grid and existing(self.grid, self.games[row].appid, Art.CAPSULE))
+        return self.games[row].appid in self.custom
 
     def _pixmap(self, row: int) -> QPixmap:
         game = self.games[row]
@@ -58,8 +62,14 @@ class GameFilter(QSortFilterProxyModel):
         self.missing_only = False
 
     def set_filters(self, text: str, missing_only: bool):
-        self.text, self.missing_only = text.strip().lower(), missing_only
-        self.invalidateFilter()
+        begin = getattr(self, "beginFilterChange", None)
+        if begin:  # Qt 6.9+
+            begin()
+            self.text, self.missing_only = text.strip().lower(), missing_only
+            self.endFilterChange()
+        else:
+            self.text, self.missing_only = text.strip().lower(), missing_only
+            self.invalidateFilter()
 
     def filterAcceptsRow(self, row, parent):
         model = self.sourceModel()
@@ -99,6 +109,8 @@ class MainWindow(QMainWindow):
         self.view.setViewMode(QListView.IconMode)
         self.view.setResizeMode(QListView.Adjust)
         self.view.setIconSize(ICON)
+        self.view.setGridSize(QSize(150, 230))
+        self.view.setWordWrap(True)
         self.view.setUniformItemSizes(True)
         self.view.setLayoutMode(QListView.Batched)
         self.view.setBatchSize(50)
@@ -133,5 +145,6 @@ class MainWindow(QMainWindow):
         self.model.beginResetModel()
         self.model.steam, self.model.grid = self.steam, acct.grid_dir
         self.model.games = installed_games(self.steam)
+        self.model.refresh_custom()
         self.model.endResetModel()
         self._refilter()
