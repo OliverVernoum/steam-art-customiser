@@ -94,7 +94,7 @@ def test_steam_running_asks_first(tmp_path, monkeypatch, answer):
 
 def test_invalid_key_message(tmp_path):
     dlg, *_ = make(tmp_path, Game(620, "Portal 2"), lambda r: httpx.Response(401, json={"success": False}))
-    assert dlg.status.text() == "Your SteamGridDB API key was rejected. Set a new one in Settings."
+    assert dlg.status.text() == "Your SteamGridDB API key was rejected. Set a new one with the API key button."
 
 
 def test_no_results_message(tmp_path):

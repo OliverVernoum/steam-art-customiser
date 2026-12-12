@@ -1,103 +1,179 @@
 # steamart - Steam Art Customiser
 
-A small PySide6 desktop app that reads your local Steam library (installed games and non-Steam shortcuts), lets you browse [SteamGridDB](https://www.steamgriddb.com/) artwork, and applies it with one click into Steam's custom-art folder.
+A small desktop app (Python 3.12 + PySide6) that reads your local Steam library, lets you browse [SteamGridDB](https://www.steamgriddb.com/) artwork, and applies it into Steam's custom-art folder. Every change is backed up first, so you can undo it.
 
-## What it does
+## Features
 
-- Reads installed games (`libraryfolders.vdf` + `appmanifest_*.acf`) and non-Steam shortcuts (`shortcuts.vdf`).
-- Browses SteamGridDB art (capsules, wide capsules, heroes, logos, icons).
-- One-click apply into `userdata/<id>/config/grid/`, plus bulk apply.
-- Backs up whatever it replaces and can revert.
-- **Writes only inside `config/grid/` and its own backup folder.** `shortcuts.vdf` and `localconfig.vdf` are read-only to this app.
+- **Library grid** of installed Steam games and non-Steam shortcuts (games you added to Steam by hand). Thumbnails show your custom art, or Steam's own cached art if you have none.
+- **Search** box, a **Show** filter (All / Steam installed / Not installed / Non-Steam) and a **Missing capsule art only** filter.
+- **Per-game art browser** (double-click a game): tabs for Capsule, Wide, Hero, Logo and Icon; style, size, type (static/animated) and NSFW/humor filters; paging (50 per page); thumbnail previews; author, score and size details; a "View on SteamGridDB" attribution link; **Apply** and **Revert this game**. For non-Steam shortcuts it searches SteamGridDB by name and lets you pick the match.
+- **Bulk apply** (toolbar button; dry run, progress bar, cancel): see [Bulk apply](#bulk-apply).
+- **Owned games** that are not installed appear too (tooltip "Owned, not installed", shown under Show > Not installed) if you save a Steam Web API key with the **Steam Web API key...** toolbar button. See [Optional: Steam Web API key](#optional-steam-web-api-key).
+- **Backups and revert**: see [Backups](#backups).
+- **Restart Steam** button (asks first, then closes Steam cleanly and starts it again).
+- **API keys** are kept in your operating system's keychain.
 
 ## Setup and run
 
-Windows:
+You need Python 3.12 or newer.
 
-```
+**Windows (PowerShell)**
+
+```powershell
 py -3.12 -m venv .venv
-.venv\Scripts\activate
-pip install -e .[test]
+.venv\Scripts\Activate.ps1
+pip install -e ".[test]"
 python -m steamart
 ```
 
-macOS / Linux:
+**macOS / Linux**
 
-```
+```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[test]"
 python -m steamart
 ```
 
-Run tests: `pytest`.
-If Steam is in an unusual place, set `STEAMART_STEAM_PATH` to the Steam folder.
+**Linux notes**
 
-## SteamGridDB API key
+- Qt needs some system libraries, for example `libegl1` and `libxkbcommon0` (Debian/Ubuntu: `sudo apt install libegl1 libxkbcommon0`). If the app will not start, the error message names the missing library.
+- Saving API keys needs a Secret Service keyring running (GNOME Keyring or KWallet). Without one the app tells you the key cannot be saved securely and does not store it anywhere else.
 
-1. Log in at steamgriddb.com.
-2. Open Preferences: https://www.steamgriddb.com/profile/preferences
-3. Go to the API section and generate a key.
-4. Paste it into the app.
+**Run the tests**
 
-The key is stored in the OS keychain (Windows Credential Manager, macOS Keychain, or Secret Service on Linux). It is never written to files or logs. On Linux without a Secret Service the app will not save it (you would need to paste it each run).
+```bash
+pytest
+QT_QPA_PLATFORM=offscreen pytest   # headless machine / CI, no display needed
+```
 
-## Grid filenames
+(On Windows PowerShell: `$env:QT_QPA_PLATFORM="offscreen"; pytest`.)
+
+**Steam in an unusual place?** Set the `STEAMART_STEAM_PATH` environment variable to your Steam folder. Otherwise the app looks in the registry/default folders (Windows: registry then `C:\Program Files (x86)\Steam`; macOS: `~/Library/Application Support/Steam`; Linux: `~/.steam/steam`, `~/.local/share/Steam`, and the Flatpak folder).
+
+## API keys
+
+### SteamGridDB API key (required for browsing art)
+
+1. Go to [steamgriddb.com](https://www.steamgriddb.com/) and log in.
+2. Open Preferences: <https://www.steamgriddb.com/profile/preferences>
+3. Open the **API** section and generate a key.
+4. In the app, click **API key...** (it also asks the first time you open a game) and paste it.
+
+### Optional: Steam Web API key
+
+Only needed to list games you own but have not installed. Click **Steam Web API key...** in the toolbar and paste it (saving an empty box removes it). Get one at <https://steamcommunity.com/dev/apikey>. Your Steam profile's **Game details** must be set to **public**, or Steam returns an empty list.
+
+### Where keys live
+
+Keys are stored in the OS keychain (Windows Credential Manager, macOS Keychain, or Secret Service on Linux) through the `keyring` library (`steamart/secrets.py`). They are never written to files or logs, and are never part of this repository.
+
+## How Steam custom art works
+
+Steam looks for custom art in a `grid` folder inside each Steam account's `userdata` folder:
+
+| OS | Folder |
+|---|---|
+| Windows | `C:\Program Files (x86)\Steam\userdata\<account id>\config\grid\` |
+| macOS | `~/Library/Application Support/Steam/userdata/<account id>/config/grid/` |
+| Linux | `~/.steam/steam/userdata/<account id>/config/grid/` (or `~/.local/share/Steam/...`) |
+
+`<account id>` is the number-named folder under `userdata/` (the app finds it from `loginusers.vdf`). File names (from Steam ROM Manager's `artwork-types/available-artwork-types.ts`):
 
 | File | Meaning |
 |---|---|
 | `{appid}p.png` | Portrait capsule, 600x900 |
 | `{appid}.png` | Wide capsule, 920x430 (or 460x215) |
-| `{appid}_hero.png` | Hero banner |
-| `{appid}_logo.png` | Logo |
+| `{appid}_hero.png` | Hero banner at the top of the game page |
+| `{appid}_logo.png` | Logo drawn over the hero |
 | `{appid}_icon.png` | Icon |
-| `{appid}.json` | Logo position. Written by Steam; we back it up but never generate it |
+| `{appid}.json` | Logo position. Written by Steam; the app backs it up but never generates it |
 
-Source: Steam ROM Manager `artwork-types/available-artwork-types.ts`.
+- The app only **writes** `.png` and `.jpg`. It recognises the format from the file's first bytes, not the URL.
+- **WebP is refused.** SteamGridDB offers it, and Steam Rom Manager saves it under a `.png` name where it often works, but Steam is only documented to read PNG/JPEG, so the app refuses it to be safe. The art browser does not even ask for WebP.
+- **Steam must restart** to show changes. If Steam is running when you apply, the app warns and lets you apply anyway; use **Restart Steam** afterwards.
 
-## Non-Steam app ids
+### Non-Steam shortcut ids
 
-- Short id (used in grid filenames): `crc32(exe + appname) | 0x80000000`
-- Long id (used by `steam://rungameid/`): `(short << 32) | 0x02000000`
-- `shortcuts.vdf` stores the appid as a signed 32-bit integer.
-- Modern Steam stores the appid in `shortcuts.vdf`; we prefer that value over the formula.
+- Short id, used in grid file names: `crc32(exe + appname) | 0x80000000`
+- Long id (for `steam://rungameid/`): `(short << 32) | 0x02000000`
+- `shortcuts.vdf` stores the id as a **signed** 32-bit integer, so the app converts it back to unsigned.
+- The stored appid is **preferred** over the formula (the formula is only the fallback if there is none).
+- `shortcuts.vdf` is **read-only** to this app. It is never modified.
 
-## Steam must restart
+## Bulk apply
 
-Steam reads custom art at startup, so close Steam before applying, or restart it afterwards, for new art to show. The app's restart button closes Steam (via `steam/process.py`) and relaunches it for you.
+Bulk apply gives every game that is missing art SteamGridDB's top-rated asset. It works in two steps so you stay in control:
+
+Open it with the **Bulk apply...** toolbar button. Tick which art types to include (Icon is off by default), choose a style, static/animated, NSFW/humor, then:
+
+1. **Preview (dry run)** (`bulk.plan`): asks SteamGridDB what it *would* apply and lists each game, art type, chosen image (score plus a "View" link to its SteamGridDB page) and status. Nothing is downloaded or written.
+2. **Apply** (`bulk.run`): downloads and applies the planned art. Each change is backed up first. One failure is recorded in the table and the batch carries on. It is enabled only after a preview found something.
+
+A progress bar shows how far along it is and **Cancel** stops after the current item. If Steam is running, you are asked whether to apply anyway. It covers every game in the grid that has no custom art for the chosen types, including owned-not-installed games. For non-Steam shortcuts it trusts SteamGridDB's first name-search result, so check those in the per-game browser.
+
+## Backups
+
+Before the app changes a file it copies the original away (`steamart/backup.py`).
+
+- **Location:** `<app data folder>/backups/<account id>/`, where the app data folder is Qt's `QStandardPaths.AppDataLocation` (for example `~/.local/share/<app name>` on Linux, `%APPDATA%\<app name>` on Windows, `~/Library/Application Support/<app name>` on macOS). The app sets its own name, so `<app name>` is `steamart/Steam Art Customiser` on Linux and Windows. On macOS it is just `Steam Art Customiser`, because Qt adds the organisation name only on Linux and Windows. The API cache lives next to it in `cache/`.
+- **Layout:** `manifest.json` plus one folder per game holding the saved originals.
+- **Manifest:** for each game and art type it records `originals` (files that were there before us) and `written` (files we created).
+- **First-original rule:** only the first backup of a slot is kept as the "original". Applying again does not overwrite it, so reverting always returns to your true original.
+- **Extra copies:** if you hand-add a file to a slot we already track, it is saved to an `extra/` folder before we delete it.
+- **Revert:** per game (the **Revert this game** button) deletes the files the app wrote and restores the originals. `BackupStore.revert_all` reverts every game; there is no button for it yet.
 
 ## Module guide
 
-- `steam/vdf.py` - parser for Valve's text and binary VDF formats. Needed because Steam stores libraries, shortcuts and settings in VDF. It treats files as untrusted: size, depth and length limits.
-- `steam/paths.py` - finds the Steam install (registry, default folders, `STEAMART_STEAM_PATH`) and lists user accounts under `userdata/`.
-- `steam/library.py` - lists installed games from library folders and app manifests.
-- `steam/shortcuts.py` - reads non-Steam shortcuts and works out their appids.
-- `steam/process.py` - detects whether Steam is running and closes/restarts it.
-- `artnames.py` - single place that maps (appid, art type) to grid filenames, and finds existing art.
-- `sgdb.py` - SteamGridDB API client: search, list art, download with safety checks.
-- `apply.py` - copies art into `config/grid/` (single and bulk), with path checks.
-- `backup.py` - saves replaced files to the app's backup folder and restores them.
-- `secrets.py` - API key storage through the OS keychain via `keyring`.
-- `ui/` - PySide6 windows and widgets. Keeps no logic beyond display and wiring.
+| Module | What and why |
+|---|---|
+| `__main__.py` | Starts Qt and shows the main window (`python -m steamart`). |
+| `artnames.py` | The one place that turns (appid, art type) into a grid file name, finds existing custom art, and locates Steam's own cached art for thumbnails. Keeping it in one place means every other module builds file names the same safe way. |
+| `secrets.py` | Saves, reads and deletes API keys in the OS keychain via `keyring`, and checks a key looks sane before saving. |
+| `sgdb.py` | The SteamGridDB API client: rate limited (0.5 s between requests), retrying, caches responses and thumbnails on disk, and rejects unexpected data. |
+| `apply.py` | Downloads an image safely and writes it into `config/grid/`, backing up first. Detects the image type, writes atomically (temp file then rename), removes stale files of other extensions for the same slot. |
+| `backup.py` | Backup store and revert, with a manifest that is validated on every read. |
+| `bulk.py` | Bulk apply logic: `missing()` finds jobs, `plan()` is the dry run, `run()` applies them. Takes `cancelled` and `progress` callbacks so the UI can show a bar and Cancel button. |
+| `steam/vdf.py` | Parsers for Valve's text VDF (libraries, accounts, app manifests) and binary VDF (`shortcuts.vdf`). Read-only, size- and depth-limited. |
+| `steam/paths.py` | Finds the Steam folder per OS and lists accounts under `userdata/`. |
+| `steam/library.py` | Lists installed games from library folders and `appmanifest_*.acf` files, and defines the `Game` record. |
+| `steam/shortcuts.py` | Reads non-Steam shortcuts and works out their app ids. |
+| `steam/process.py` | Detects whether Steam is running, and shuts it down/starts it via `steam://` URLs. |
+| `steam/webapi.py` | Fetches your owned games from the Steam Web API with your own key (optional) so uninstalled games show up. Keeps the key out of errors and logs. |
+| `ui/main_window.py` | Main window: account picker, search and filters, game grid, toolbar actions (API keys, Bulk apply, Restart Steam). Fetches owned games in the background. |
+| `ui/art_browser.py` | Per-game art browser dialog. Network calls run in worker threads so the window never freezes. |
+| `ui/bulk_dialog.py` | The bulk apply window: options, Preview, Apply, progress bar, Cancel and a results table. Work runs in a worker thread. |
 
 ## Security notes
 
-- **Path traversal:** every write target is resolved and checked to be inside `config/grid/` (or the backup folder); filenames are built from integer ids, never from remote strings.
-- **Host allowlist:** downloads only from SteamGridDB hosts over HTTPS; redirects to other hosts are refused.
-- **Size caps:** downloads and VDF reads have maximum sizes so a hostile server or file cannot exhaust memory or disk.
-- **Magic-byte checks:** downloaded files must really be PNG/JPEG/etc. by their first bytes, not just by extension or Content-Type.
-- **Untrusted VDF:** VDF files are user-editable and can be malformed; the parser limits depth and size and raises `VDFError` instead of crashing.
-- **API key:** lives in the OS keychain only; no secrets in the repo, files or logs.
+What each defence protects against, and where it lives:
 
-## Known uncertainties
+| Defence | Protects against | File |
+|---|---|---|
+| **Path-traversal checks**: file names are built from integer ids and a fixed list of suffixes, then resolved and checked to be inside the grid folder | A bad name like `../../x` writing outside `config/grid/` | `apply.py` (`_in_grid`), `backup.py` (`safe_path`), `artnames.py` |
+| **Download host allowlist, https only, no redirects**: only `*.steamgriddb.com` | A malicious or hijacked link making the app fetch from another server | `apply.py` (`download`), `sgdb.py` (`_is_sgdb_url`, `follow_redirects=False`) |
+| **Size caps**: 20 MB per applied image, 10 MB per thumbnail, 5 MB per API reply, 16 MB per VDF file | A hostile server or file filling memory or disk | `apply.py`, `sgdb.py`, `steam/vdf.py` |
+| **Content-Type plus magic-byte checks** | A server labelling non-image data as an image; the real format is read from the first bytes | `apply.py` (`sniff`), `sgdb.py` (`thumbnail`) |
+| **Untrusted VDF limits**: depth limit, unknown types rejected, errors raised as `VDFError` | Corrupt or crafted Steam files crashing the app | `steam/vdf.py` |
+| **Untrusted backup manifest validation**: manifest file names must match a strict pattern and belong to the game being reverted | A tampered `manifest.json` making revert overwrite or delete other files | `backup.py` (`SAFE_NAME`, `safe_path`) |
+| **Keys in the OS keychain** | Keys sitting in plain text files | `secrets.py` |
+| **Web API key never in logs or errors**: the key travels in the URL, so `webapi.py` replaces network errors with a fixed message and turns down `httpx`'s URL logging | Leaking the key through error dialogs or log files | `steam/webapi.py` |
+| **Writes only to `config/grid/` and the app's own data folder**; `shortcuts.vdf` and `localconfig.vdf` are read-only | Damaging your Steam setup | `apply.py`, `backup.py`, `steam/shortcuts.py` |
+| **No secrets in the repo** (`.env`, `*.key` are git-ignored) | Accidentally publishing a key | `.gitignore` |
 
-- Steam may ignore custom icons for Steam (non-shortcut) games.
-- The `librarycache` layout has changed between Steam versions.
-- SteamGridDB result sort order is undocumented.
-- SteamGridDB rate limits are undocumented.
-- Animated art is not supported yet.
-- Windows and macOS are not tested in CI.
+## Known limitations
+
+This is honest about what has **not** been verified:
+
+- **Not tested against a real Steam install, the live SteamGridDB or Steam Web APIs, Windows or macOS.** The tests use fake Steam folders and fake HTTP responses (`tests/fakesteam.py`) on Linux.
+- Steam may ignore custom **icon** art for Steam (non-shortcut) games.
+- Steam's `appcache/librarycache` layout has changed between versions, so thumbnails of games with no custom art may be missing (`artnames.steam_default`).
+- SteamGridDB's result sort order and rate limits are undocumented. The app waits 0.5 s between requests and retries with back-off.
+- Thumbnails share that 0.5 s limit, so a page of 50 can take around 25 s to fill.
+- Animated art is not supported (animated results can be listed but only PNG/JPEG is applied).
+- Release-year format in the shortcut match list is unverified (the app assumes a Unix timestamp).
+- Bulk apply and the owned-games list need a real SteamGridDB / Steam account to verify. Web API reply size is capped at 10 MB.
 
 ## Attribution
 
-Artwork comes from [SteamGridDB](https://www.steamgriddb.com/) and belongs to its authors. Link back to each asset's SteamGridDB page and respect the site's terms of use. This project is not affiliated with Valve or SteamGridDB.
+Artwork comes from [SteamGridDB](https://www.steamgriddb.com/) and belongs to its artists. The art browser links each asset back to its SteamGridDB page; please keep that link, credit the artist, and respect SteamGridDB's terms of use. This project is not affiliated with Valve or SteamGridDB.

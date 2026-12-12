@@ -59,7 +59,7 @@ class _Task(QRunnable):
 def describe(exc: Exception) -> str:
     """Friendly text for an error."""
     if isinstance(exc, sgdb.InvalidKeyError):
-        return "Your SteamGridDB API key was rejected. Set a new one in Settings."
+        return "Your SteamGridDB API key was rejected. Set a new one with the API key button."
     if isinstance(exc, sgdb.OfflineError):
         return "Can't reach SteamGridDB — check your connection."
     if isinstance(exc, httpx.HTTPError):
