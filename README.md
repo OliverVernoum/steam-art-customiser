@@ -112,6 +112,20 @@ Open it with the **Bulk apply...** toolbar button. Tick which art types to inclu
 
 A progress bar shows how far along it is and **Cancel** stops after the current item. If Steam is running, you are asked whether to apply anyway. It covers every game in the grid that has no custom art for the chosen types, including owned-not-installed games. For non-Steam shortcuts it trusts SteamGridDB's first name-search result, so check those in the per-game browser.
 
+## Presets
+
+A preset is a saved set of filters, such as "Vertical capsules only" or "Clean (no logo grids)". Pick one from the **Preset** menu in the bulk window, or per tab in the art browser. Changing any option by hand switches to **Custom**. In the bulk window, **Save preset…** stores your current options under a name and **Delete preset** removes one of yours. The built-in presets can't be changed. Your presets live in `presets.json` in the app data folder. That file is checked like any other untrusted input, so a broken or hand-edited file is ignored rather than crashing the app.
+
+## Art packs
+
+**Art packs → Export art pack…** saves every custom PNG/JPEG for the current account into a `.zip` with a `manifest.json` listing each image, its game and its SHA-256 checksum. **Import art pack…** opens a preview first. It shows which images match games in *your* library, which would replace existing art, and lets you untick any. Importing backs up your current art first, just like Apply, so Revert works.
+
+- Steam games are matched by app ID, which is the same for everyone.
+- Non-Steam shortcuts are matched by **name** (ignoring case and spaces at the ends), because their IDs come from each PC's exe path. If you have two shortcuts with the same name, the app won't guess.
+- Logo position files (`{appid}.json`) are not included: they describe your own layout.
+
+A pack from someone else is treated as hostile. Nothing is extracted using the zip's own file names, so "zip slip" can't happen. Sizes, entry count, checksums and image types are all checked (see Security notes).
+
 ## Backups
 
 Before the app changes a file it copies the original away (`steamart/backup.py`).
@@ -133,6 +147,8 @@ Before the app changes a file it copies the original away (`steamart/backup.py`)
 | `sgdb.py` | The SteamGridDB API client. API calls are paced at 0.5 s apart. Thumbnails come from the image CDN, so they skip that pacing and download at most 6 at a time instead (about 0.5 s for a page of 50 in a mock test). It retries with back-off, caches responses and thumbnails on disk, and rejects unexpected data. |
 | `apply.py` | Downloads an image safely and writes it into `config/grid/`, backing up first. Detects the image type, writes atomically (temp file then rename), removes stale files of other extensions for the same slot. |
 | `backup.py` | Backup store and revert, with a manifest that is validated on every read. |
+| `presets.py` | Built-in and saved filter presets, and turning a preset into the filters the API client and bulk tool use. Validates the presets file. |
+| `artpack.py` | Export art to a zip pack, check a pack from someone else, match its images to your games, and import them with backups. No Qt in here, so it is easy to test. |
 | `bulk.py` | Bulk apply logic: `missing()` finds jobs, `plan()` is the dry run, `run()` applies them. Takes `cancelled` and `progress` callbacks so the UI can show a bar and Cancel button. |
 | `steam/vdf.py` | Parsers for Valve's text VDF (libraries, accounts, app manifests) and binary VDF (`shortcuts.vdf`). Read-only, size- and depth-limited. |
 | `steam/paths.py` | Finds the Steam folder per OS and lists accounts under `userdata/`. |
@@ -140,8 +156,9 @@ Before the app changes a file it copies the original away (`steamart/backup.py`)
 | `steam/shortcuts.py` | Reads non-Steam shortcuts and works out their app ids. |
 | `steam/process.py` | Detects whether Steam is running, and shuts it down/starts it via `steam://` URLs. |
 | `steam/webapi.py` | Fetches your owned games from the Steam Web API with your own key (optional) so uninstalled games show up. Keeps the key out of errors and logs. The list is cached on disk for 6 hours (never the key itself), used again when you're offline, and refetched with **Refresh owned games**. |
-| `ui/main_window.py` | Main window: account picker, search and filters, game grid, toolbar actions (API keys, Bulk apply, Restart Steam). Fetches owned games in the background. |
+| `ui/main_window.py` | Main window: account picker, search and filters, game grid, toolbar actions (Settings menu for API keys, Bulk apply, Revert all, Art packs, Restart Steam). Fetches owned games in the background. |
 | `ui/art_browser.py` | Per-game art browser dialog. Network calls run in worker threads so the window never freezes. |
+| `ui/artpack_dialog.py` | The import preview window: a table of the pack's images and their matches, with Import, progress and Cancel. |
 | `ui/bulk_dialog.py` | The bulk apply window: options, Preview, Apply, progress bar, Cancel and a results table. Work runs in a worker thread. |
 
 ## Security notes
@@ -163,6 +180,7 @@ What each defence protects against, and where it lives:
 | **UNC library paths skipped** (`\\server\share`) | On Windows, touching a remote path can send your login hash to that server | `steam/library.py` |
 | **Web API key never in logs or errors**: the key travels in the URL, so `webapi.py` replaces network errors with a fixed message and turns down `httpx`'s URL logging | Leaking the key through error dialogs or log files | `steam/webapi.py` |
 | **Writes only to `config/grid/` and the app's own data folder**; `shortcuts.vdf` and `localconfig.vdf` are read-only | Damaging your Steam setup | `apply.py`, `backup.py`, `steam/shortcuts.py` |
+| **Hostile art packs**: nothing extracted by zip name; manifest shape, member names, sizes (header vs manifest vs bytes actually read), total size, entry count, encryption flag and duplicates all checked; each image's SHA-256 and magic bytes verified before it is applied | Zip slip, zip bombs, lying size headers, tampered or non-image files | `artpack.py` |
 | **No secrets in the repo** (`.env`, `*.key` are git-ignored) | Accidentally publishing a key | `.gitignore` |
 
 ## Known limitations

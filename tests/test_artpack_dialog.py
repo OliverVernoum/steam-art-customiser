@@ -50,6 +50,7 @@ def fake_artpack(monkeypatch):
         mod.calls.append(pairs) or [(e, g, None) for e, g in pairs])
     mod.export_pack = lambda path, grid, games, progress=None: mod.calls.append((path, grid, games)) or 3
     monkeypatch.setitem(sys.modules, "steamart.artpack", mod)
+    monkeypatch.setattr("steamart.artpack", mod, raising=False)  # "from steamart import artpack" reads the package attribute once the real module is loaded
     monkeypatch.setattr(art_browser, "warn", lambda parent, title, text: mod.calls.append(("warn", text)))
     monkeypatch.setattr("steamart.ui.artpack_dialog.warn", art_browser.warn)
     return mod
