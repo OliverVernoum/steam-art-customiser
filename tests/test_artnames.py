@@ -1,0 +1,30 @@
+import pytest
+
+from steamart.artnames import Art, existing, filename, steam_default
+from tests.fakesteam import PNG_1X1, make_fake_steam
+
+
+@pytest.mark.parametrize("art,expected", [
+    (Art.CAPSULE, "620p.png"), (Art.WIDE, "620.png"), (Art.HERO, "620_hero.png"),
+    (Art.LOGO, "620_logo.png"), (Art.ICON, "620_icon.png")])
+def test_filename(art, expected):
+    assert filename(620, art) == expected
+
+
+@pytest.mark.parametrize("appid,ext", [(0, ".png"), (0x100000000, ".png"), (620, ".exe")])
+def test_rejects(appid, ext):
+    with pytest.raises(ValueError):
+        filename(appid, Art.CAPSULE, ext)
+
+
+def test_existing_and_defaults(tmp_path):
+    steam = make_fake_steam(tmp_path)
+    grid = steam / "userdata" / "22202" / "config" / "grid"
+    assert existing(grid, 620, Art.CAPSULE) == [grid / "620p.png"]
+    assert existing(grid, 400, Art.CAPSULE) == []
+    assert steam_default(steam, 400).name == "400_library_600x900.jpg"
+    assert steam_default(steam, 620) is None
+    sub = steam / "appcache" / "librarycache" / "70"
+    sub.mkdir()
+    (sub / "library_600x900.jpg").write_bytes(PNG_1X1)
+    assert steam_default(steam, 70) == sub / "library_600x900.jpg"

@@ -1,0 +1,81 @@
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from steamart.steam import paths
+from tests.fakesteam import make_fake_steam
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    monkeypatch.delenv("STEAMART_STEAM_PATH", raising=False)
+
+
+def test_env_override(tmp_path, monkeypatch):
+    steam = make_fake_steam(tmp_path)
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(steam))
+    assert paths.find_steam() == steam.resolve()
+
+
+def test_linux(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert paths.find_steam() is None
+    (tmp_path / ".local" / "share" / "Steam" / "steamapps").mkdir(parents=True)
+    assert paths.find_steam() == (tmp_path / ".local" / "share" / "Steam").resolve()
+
+
+def test_darwin(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    s = tmp_path / "Library" / "Application Support" / "Steam"
+    (s / "userdata").mkdir(parents=True)
+    assert paths.find_steam() == s.resolve()
+
+
+def _fake_winreg(monkeypatch, value=None):
+    class Key:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    mod = types.ModuleType("winreg")
+    mod.HKEY_CURRENT_USER = 1
+
+    def open_key(*a):
+        if value is None:
+            raise OSError("no key")
+        return Key()
+
+    mod.OpenKey = open_key
+    mod.QueryValueEx = lambda key, name: (value, 1)
+    monkeypatch.setitem(sys.modules, "winreg", mod)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+
+def test_windows_registry(tmp_path, monkeypatch):
+    steam = make_fake_steam(tmp_path)
+    _fake_winreg(monkeypatch, str(steam))
+    assert paths.find_steam() == steam.resolve()
+
+
+def test_windows_oserror_fallback(tmp_path, monkeypatch):
+    _fake_winreg(monkeypatch, None)
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path))
+    assert paths.find_steam() is None
+    (tmp_path / "Steam" / "steamapps").mkdir(parents=True)
+    assert paths.find_steam() == (tmp_path / "Steam").resolve()
+
+
+def test_list_accounts(tmp_path):
+    steam = make_fake_steam(tmp_path)
+    (steam / "userdata" / "5").mkdir()
+    accts = paths.list_accounts(steam)
+    assert [(a.id3, a.name) for a in accts] == [("22202", "Gabe"), ("5", "Unknown account 5")]
+    assert accts[0].grid_dir == steam / "userdata" / "22202" / "config" / "grid"
+
+
+def test_list_accounts_no_loginusers(tmp_path):
+    (tmp_path / "userdata" / "7").mkdir(parents=True)
+    assert [a.id3 for a in paths.list_accounts(tmp_path)] == ["7"]
