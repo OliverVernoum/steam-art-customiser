@@ -63,3 +63,14 @@ def test_malicious_manifest_names_ignored(tmp_path):
                              "written": ["../evil.png", "441p.png", "/etc/passwd"]}}}))
     assert store.revert(grid, APP) == []
     assert victim.read_bytes() == b"keep" and (grid / "441p.png").exists()
+
+
+def test_hand_added_file_backed_up_before_delete(tmp_path):
+    grid, store = setup(tmp_path)
+    (grid / "440p.jpg").write_bytes(b"original")
+    apply_image(grid, APP, Art.CAPSULE, PNG, store)
+    (grid / "440p.jpg").write_bytes(b"hand")
+    apply_image(grid, APP, Art.CAPSULE, PNG + b"2", store)
+    assert (tmp_path / "backups" / "440" / "extra" / "440p.jpg").read_bytes() == b"hand"
+    store.revert(grid, APP)
+    assert (grid / "440p.jpg").read_bytes() == b"original"

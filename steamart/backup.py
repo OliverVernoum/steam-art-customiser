@@ -50,9 +50,18 @@ class BackupStore:
         """Copy the user's original files for this slot, the first time only."""
         data = self._load()
         slots = data.setdefault(str(appid), {})
-        if art.name in slots:
-            return  # already backed up: keep the true original
         folder = self.root / str(appid)
+        if art.name in slots:  # keep the true original; just save hand-added files apply_image would delete
+            slot = slots[art.name] if isinstance(slots[art.name], dict) else {}
+            extra = [f for f in artnames.existing(grid, appid, art) if f.name not in slot.get("written", [])]
+            if extra and isinstance(slots[art.name], dict):
+                (folder / "extra").mkdir(parents=True, exist_ok=True)
+                for path in extra:
+                    shutil.copy2(path, folder / "extra" / path.name)
+                kept = slot.setdefault("extra", [])
+                kept += [f.name for f in extra if f.name not in kept]
+                self._save(data)
+            return
         folder.mkdir(parents=True, exist_ok=True)
         files = artnames.existing(grid, appid, art)
         logo_pos = grid / f"{appid}.json"  # logo position, written by Steam; we only back it up
