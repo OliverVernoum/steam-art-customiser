@@ -4,7 +4,7 @@ from pathlib import Path
 import httpx
 from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRunnable, QSize,
                             QSortFilterProxyModel, QStandardPaths, Qt, QThreadPool, Signal)
-from PySide6.QtGui import QAction, QColor, QImageReader, QPixmap, QPixmapCache
+from PySide6.QtGui import QAction, QColor, QImageReader, QKeySequence, QPixmap, QPixmapCache, QShortcut
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QInputDialog, QLabel, QLineEdit,
                                QListView, QMainWindow, QMenu, QMessageBox, QProgressDialog,
                                QToolBar, QToolButton)
@@ -259,7 +259,19 @@ class MainWindow(QMainWindow):
         self.missing.toggled.connect(self._refilter)
         self.kind_box.currentIndexChanged.connect(self._refilter)
         self.game_activated.connect(self.open_browser)
+        self.view.setFocusPolicy(Qt.StrongFocus)
+        for key in ("Return", "Enter"):  # the view's own `activated` also fires on a single click in KDE
+            QShortcut(QKeySequence(key), self.view, self._open_current, context=Qt.WidgetShortcut)
+        QShortcut(QKeySequence.Find, self, lambda: (self.search.setFocus(), self.search.selectAll()))
+        self.setTabOrder(self.account_box, self.search)
+        self.setTabOrder(self.search, self.missing)
+        self.setTabOrder(self.missing, self.kind_box)
+        self.setTabOrder(self.kind_box, self.view)
         self.reload()
+
+    def _open_current(self):
+        if (i := self.view.currentIndex()).isValid():
+            self.game_activated.emit(i.data(Qt.UserRole))
 
     def current_account(self):
         return self.account_box.currentData()

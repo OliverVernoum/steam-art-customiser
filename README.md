@@ -205,3 +205,19 @@ Artwork comes from [SteamGridDB](https://www.steamgriddb.com/) and belongs to it
 ## Licence
 
 MIT, see [LICENSE](LICENSE). The artwork itself belongs to its SteamGridDB artists and is not covered by this licence.
+
+## Steam Deck
+
+**Not tested on a real Steam Deck.** The pieces below are verified only on desktop Linux (offscreen Qt at 1280x800, a no-root install script run in a temp HOME).
+
+1. Switch to Desktop Mode, open Konsole, and clone or copy this repo.
+2. Run `packaging/install-linux.sh`. It needs no root (SteamOS's root filesystem is read-only). It creates a venv in `~/.local/share/steamart/venv`, installs the app and writes `~/.local/share/applications/steamart.desktop`. Re-running it upgrades the install.
+3. To launch from Game Mode, add it in Steam: Add a Game, Add a Non-Steam Game, pick "Steam Art Customiser".
+4. Enter your SteamGridDB API key in Desktop Mode. Keys are stored in the system keyring (KWallet in Desktop Mode). Game Mode has no wallet, so the app refuses to save keys there and shows an error rather than storing them insecurely.
+5. Steam must be closed before art is applied, because it rewrites its files on exit. The app offers to restart Steam for you.
+
+Steam is found at `~/.local/share/Steam` (native, also reached via the `~/.steam/steam` symlink) or `~/.var/app/com.valvesoftware.Steam/.local/share/Steam` (Flatpak). Set `STEAMART_STEAM_PATH` for anything else.
+
+Keyboard: Ctrl+F focuses search, Enter opens the art browser for the selected game.
+
+Known gaps: the Game Mode on-screen keyboard and controller input are untested.

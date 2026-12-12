@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Steam Art Customiser
+Comment=Apply SteamGridDB artwork to your Steam library
+Exec=steamart
+Terminal=false
+Categories=Game;Utility;

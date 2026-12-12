@@ -400,3 +400,25 @@ def test_art_packs_menu_in_toolbar(app, tmp_path, monkeypatch):
     monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
     w = MainWindow()
     assert [a.text() for a in w.export_action.parent().actions()] == ["Export art pack…", "Import art pack…"]
+
+
+def test_enter_opens_browser_and_ctrl_f_focuses_search(app, tmp_path, monkeypatch):
+    from PySide6.QtCore import QModelIndex
+    from PySide6.QtGui import QKeySequence
+    from PySide6.QtTest import QTest
+    monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
+    w = MainWindow()
+    w.show()
+    w.activateWindow()
+    QTest.qWaitForWindowActive(w)
+    opened = []
+    monkeypatch.setattr(w, "open_browser", lambda g: opened.append(g))
+    w.game_activated.disconnect()
+    w.game_activated.connect(w.open_browser)
+    w.view.setFocus()
+    w.view.setCurrentIndex(w.proxy.index(0, 0))
+    QTest.keyClick(w.view, Qt.Key_Return)
+    assert len(opened) == 1 and opened[0] is w.proxy.index(0, 0).data(Qt.UserRole)
+    w.search.clearFocus()
+    QTest.keySequence(w, QKeySequence.Find)
+    assert w.search.hasFocus()

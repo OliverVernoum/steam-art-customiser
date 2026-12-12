@@ -87,3 +87,16 @@ def test_linux_snap(tmp_path, monkeypatch):
     snap = tmp_path / "snap" / "steam" / "common" / ".local" / "share" / "Steam"
     (snap / "steamapps").mkdir(parents=True)
     assert paths.find_steam() == snap.resolve()
+
+
+def test_steamos_flatpak_and_symlink(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    fp = tmp_path / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam"
+    (fp / "userdata").mkdir(parents=True)
+    assert paths.find_steam() == fp.resolve()
+    native = tmp_path / ".local" / "share" / "Steam"
+    (native / "steamapps").mkdir(parents=True)
+    (tmp_path / ".steam").mkdir()
+    (tmp_path / ".steam" / "steam").symlink_to(native)  # SteamOS: ~/.steam/steam -> native install
+    assert paths.find_steam() == native.resolve()
