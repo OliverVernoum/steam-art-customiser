@@ -17,7 +17,7 @@ from PySide6.QtGui import QColor, QIcon, QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QFrame, QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget)
 
-from steamart import apply, presets, sgdb
+from steamart import apply, bulk, presets, sgdb
 from steamart.artnames import Art
 from steamart.backup import BackupStore
 from steamart.steam.library import Game
@@ -28,12 +28,9 @@ TABS = [("Capsule", Art.CAPSULE, sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS),
         ("Hero", Art.HERO, sgdb.HERO_STYLES, sgdb.HERO_DIMENSIONS),
         ("Logo", Art.LOGO, sgdb.LOGO_STYLES, ()),
         ("Icon", Art.ICON, sgdb.ICON_STYLES, ())]
-# Static art stays plain PNG/JPEG. Animated art is APNG (image/png) or WebP, which apply saves as .png
-# (SteamGridDB's own advice). SteamGridDB icons can't be WebP, so icons never ask for it.
+# Mimes per art type come from bulk.py: SteamGridDB rejects (400) a mime its endpoint doesn't list (logos: no JPEG).
 # Thumbnails show the first frame only. Animated art's thumbnail is a .webm video: with "Animate tiles" on, only the
 # tiles in view download it (once, cached) and at most MAX_PLAYING of them play; otherwise the tile is text only.
-MIMES = ("image/png", "image/jpeg")
-ANIMATED_MIMES = (*MIMES, "image/webp")
 PREVIEW = 220  # preview pane size; thumbnails are decoded no bigger than this
 ANIMATED_TEXT = "▶ Animated"  # animated tile label; the clip plays in the tile (if enabled) and the preview pane
 VIDEO_LOADING_TEXT = "Loading preview…"
@@ -214,7 +211,7 @@ class _Filters(QWidget):
         pick = lambda c: () if c is None or c.currentIndex() == 0 else (c.currentText(),)  # noqa: E731
         kind = self.kind.currentText().lower()
         # "any" = include NSFW too; SteamGridDB's "true" would mean NSFW *only*
-        mimes = MIMES if kind == "static" or self.art is Art.ICON else ANIMATED_MIMES
+        mimes = (bulk.DEFAULT_MIMES if kind == "static" else bulk.ANIMATED_MIMES)[self.art]
         return dict(styles=pick(self.style), dimensions=pick(self.dims), mimes=mimes,
                     types=sgdb.TYPES if kind == "both" else (kind,),
                     nsfw="any" if self.nsfw.isChecked() else "false",

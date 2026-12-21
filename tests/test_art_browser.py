@@ -589,3 +589,31 @@ def test_video_without_frames_times_out(tmp_path, fake_media, monkeypatch):
         app.processEvents()
         time.sleep(0.01)
     assert dlg.preview.text() == art_browser.VIDEO_FAILED_TEXT
+
+
+# Per-endpoint values from SteamGridDB's OpenAPI spec (https://www.steamgriddb.com/static/openapi.yml); anything else is a 400.
+_ALLOWED = {"Capsule": ("grids", sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS, ("image/png", "image/jpeg", "image/webp")),
+            "Wide": ("grids", sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS, ("image/png", "image/jpeg", "image/webp")),
+            "Hero": ("heroes", sgdb.HERO_STYLES, sgdb.HERO_DIMENSIONS, ("image/png", "image/jpeg", "image/webp")),
+            "Logo": ("logos", sgdb.LOGO_STYLES, (), ("image/png", "image/webp")),
+            "Icon": ("icons", sgdb.ICON_STYLES, (), ("image/png", "image/vnd.microsoft.icon"))}
+
+
+@pytest.mark.parametrize("kind", ["Static", "Animated", "Both"])
+@pytest.mark.parametrize("tab", list(_ALLOWED))
+def test_filters_only_send_values_the_endpoint_accepts(tmp_path, tab, kind):
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"))
+    f = dlg.filters[[t[0] for t in art_browser.TABS].index(tab)]
+    f.kind.setCurrentIndex(f.kind.findText(kind))
+    q = f.query()
+    _, styles, dims, mimes = _ALLOWED[tab]
+    assert q["mimes"] and set(q["mimes"]) <= set(mimes)
+    assert set(q["styles"]) <= set(styles) and set(q["dimensions"]) <= set(dims)
+    assert set(q["types"]) <= set(sgdb.TYPES)
+    # also every choice offered in the combo boxes, not just the defaults
+    for i in range(f.style.count()):
+        f.style.setCurrentIndex(i)
+        assert set(f.query()["styles"]) <= set(styles)
+    for i in range(f.dims.count() if f.dims else 0):
+        f.dims.setCurrentIndex(i)
+        assert set(f.query()["dimensions"]) <= set(dims)
