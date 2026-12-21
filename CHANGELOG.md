@@ -3,6 +3,17 @@
 Each `## vX.Y.Z` section becomes that version's GitHub release notes. Pushing a version bump in `pyproject.toml`
 to main publishes the release automatically (see `.github/workflows/release.yml`), so write the section first.
 
+## v1.4.0
+
+**Fill in blank games in one go, and the Icon and Logo tabs work again.** The app offers this update itself.
+
+- New **Fill missing art** toolbar button: finds items with no custom art and none from Steam (non-Steam games
+  included) and picks SteamGridDB's top-rated image for each. Nothing is written until you press **Apply**.
+- Bulk apply has a matching **Only items with no art at all** checkbox.
+- Fixed: the **Icon** and **Logo** tabs failed with "error 400", because the app asked for JPEGs, which SteamGridDB
+  doesn't offer for those two.
+- Fixed: logos in older Steam caches weren't recognised as Steam's own art.
+
 ## v1.3.1
 
 **Animated art now moves in the results grid too.** The app offers this update itself.
