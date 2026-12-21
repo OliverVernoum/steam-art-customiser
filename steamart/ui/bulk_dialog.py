@@ -7,7 +7,7 @@ import threading
 from typing import Callable
 
 import httpx
-from PySide6.QtCore import QObject, QThreadPool, QUrl, Qt, Signal
+from PySide6.QtCore import QObject, QThreadPool, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
                                QLabel, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
@@ -49,8 +49,10 @@ class BulkDialog(QDialog):
     applied = Signal()  # after a run that applied at least one image
 
     def __init__(self, games: list[Game], grid, client: sgdb.Client, http: httpx.Client, store: BackupStore,
-                 steam_running: Callable[[], bool], parent=None, presets_path=None):
+                 steam_running: Callable[[], bool], parent=None, presets_path=None,
+                 steam=None, only_missing=False):
         super().__init__(parent)
+        self.steam = steam  # Steam folder, to tell "no art at all" from "no custom art"
         self.presets_path = presets_path or presets.default_path()
         self.dimensions: dict = {}  # from the chosen preset; there are no controls for them
         self.games, self.grid, self.client, self.http = games, grid, client, http
@@ -63,9 +65,13 @@ class BulkDialog(QDialog):
         self._busy = False
         self._names: list[str] = []  # game name per progress step, for the progress text
         self._closed = False  # results that arrive after the window closed are ignored
-        self.setWindowTitle("Bulk apply missing art")
+        self.setWindowTitle("Fill missing art" if only_missing else "Bulk apply missing art")
         self.resize(820, 560)
         self._build()
+        self.no_art.setChecked(only_missing and steam is not None)
+        self.no_art.setEnabled(steam is not None)
+        if only_missing:
+            QTimer.singleShot(0, self.preview)  # look up straight away; Apply stays a deliberate click
 
     # --- layout ---
     def _build(self):
@@ -106,10 +112,12 @@ class BulkDialog(QDialog):
         self.humor = QCheckBox("Allow humor")
         self.humor.setChecked(True)
         self.installed_only = QCheckBox("Installed games only")
+        self.no_art = QCheckBox("Only items with no art at all")
+        self.no_art.setToolTip("Also skip items that already show Steam's own art")
         self.installed_only.setChecked(True)  # owned-but-not-installed libraries can be thousands of games
-        for box in (self.nsfw, self.humor, self.installed_only):
+        for box in (self.nsfw, self.humor, self.installed_only, self.no_art):
             box.setAccessibleName(box.text())
-        for w in (QLabel("Type"), self.kind, self.nsfw, self.humor, self.installed_only):
+        for w in (QLabel("Type"), self.kind, self.nsfw, self.humor, self.installed_only, self.no_art):
             opts.addWidget(w)
         opts.addStretch()
         layout.addLayout(opts)
@@ -280,10 +288,11 @@ class BulkDialog(QDialog):
         self.jobs = []
         self.table.setRowCount(0)
         self.summary.setText("Looking up art…")
+        steam = self.steam if self.no_art.isChecked() else None
         grid, filters, cancelled, report = self.grid, self.filters(), self._cancel.is_set, self._report()
         # missing() checks the disk for every game: do it in the worker so the window stays responsive.
         def work():
-            jobs = bulk.missing(games, grid, arts)
+            jobs = bulk.missing(games, grid, arts, steam)
             self._names = [j.game.name for j in jobs]
             return bulk.plan(jobs, self.client, filters, cancelled, report)
 
@@ -339,7 +348,8 @@ class BulkDialog(QDialog):
         self._set_busy(False)
         ready = sum(1 for j in self.jobs if j.asset)
         if kind == "plan":
-            self.summary.setText(f"{ready} of {len(self.jobs)} slots have art to apply")
+            self.summary.setText(f"{ready} of {len(self.jobs)} slots have art to apply" if self.jobs else
+                                 "Nothing is missing: every selected item already has art.")
         else:
             n = sum(j.done for j in self.jobs)
             self.summary.setText(f"Done! Applied {n} of {ready} images."

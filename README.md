@@ -131,6 +131,8 @@ Steam looks for custom art in a `grid` folder inside each Steam account's `userd
 
 Bulk apply gives every game that is missing art SteamGridDB's top-rated asset. It works in two steps so you stay in control:
 
+**Fill missing art...** (toolbar) opens the same window for items with no art at all: no custom art and none from Steam. It looks art up straight away; nothing is written until you press Apply.
+
 Open it with the **Bulk apply...** toolbar button. Tick which art types to include (Icon is off by default), choose a style, static/animated, NSFW/humor, then:
 
 1. **Preview (dry run)** (`bulk.plan`): asks SteamGridDB what it *would* apply and lists each game, art type, chosen image (score plus a "View" link to its SteamGridDB page) and status. Nothing is downloaded or written.

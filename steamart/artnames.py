@@ -49,9 +49,10 @@ def steam_default(steam: Path, appid: int, art: Art = Art.CAPSULE) -> Path | Non
     cache = steam / "appcache" / "librarycache"
     folder = cache / str(appid)
     for stem in stems:
-        flat = cache / f"{appid}_{stem}.jpg"
-        if flat.is_file():
-            return flat
+        for ext in ("jpg", "png"):  # logos are PNG
+            flat = cache / f"{appid}_{stem}.{ext}"
+            if flat.is_file():
+                return flat
         if folder.is_dir() and (found := next(folder.rglob(f"{stem}.*"), None)):
             return found
     return None

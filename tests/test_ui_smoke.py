@@ -231,14 +231,15 @@ def test_bulk_action_builds_dialog(app, tmp_path, monkeypatch, mem_keyring):
     from steamart import secrets
     monkeypatch.setenv("STEAMART_STEAM_PATH", str(make_fake_steam(tmp_path)))
     secrets.set_key("sgdbkey", name="steamgriddb")
-    seen = []
+    seen, kw = [], []
 
     class FakeBulk(QObject):
         applied = Signal()
 
-        def __init__(self, *args):
+        def __init__(self, *args, **kwargs):
             super().__init__()
             seen.append(args)
+            kw.append(kwargs)
 
         def exec(self):
             self.applied.emit()
@@ -251,6 +252,10 @@ def test_bulk_action_builds_dialog(app, tmp_path, monkeypatch, mem_keyring):
     assert len(games) == 5 and grid == w.current_account().grid_dir
     assert client is w.client and http is w.http and parent is w
     assert callable(running) and store is w.stores["22202"]
+    assert kw[0] == {"steam": w.steam, "only_missing": False}
+    w.open_fill_missing()  # the toolbar action: same dialog, "no art at all" mode
+    assert kw[1] == {"steam": w.steam, "only_missing": True}
+    assert "Fill missing art…" in [a.text() for a in w.bar.actions()]
 
 
 def _msgs(monkeypatch, answer):
@@ -365,7 +370,7 @@ def test_dialogs_are_freed(app, tmp_path, monkeypatch, mem_keyring):
     class Fake(QObject):
         applied = Signal()
 
-        def __init__(self, *args):
+        def __init__(self, *args, **kwargs):
             super().__init__()
 
         def exec(self):

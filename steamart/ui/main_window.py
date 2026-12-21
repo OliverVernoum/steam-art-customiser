@@ -378,6 +378,9 @@ class MainWindow(QMainWindow):
         bar.addSeparator()
         bulk_action = QAction(icon(QStyle.SP_DialogApplyButton), "Bulk apply…", self, triggered=self.open_bulk)
         bulk_action.setToolTip("Find and apply art for many games at once")
+        fill_action = QAction(icon(QStyle.SP_DialogApplyButton), "Fill missing art…", self,
+                              triggered=self.open_fill_missing)
+        fill_action.setToolTip("Find art for games that show none at all, then review before applying")
         self.restart_action = QAction(icon(QStyle.SP_BrowserReload), "Restart Steam", self,
                                       triggered=self.restart_steam)
         self.restart_action.setToolTip("Restart Steam so it shows the new art")
@@ -397,6 +400,7 @@ class MainWindow(QMainWindow):
         more.menu().addActions([self.refresh_action, revert_action])
         more.menu().addAction(icon(QStyle.SP_ArrowUp), "Check for updates…", lambda: self.check_updates(manual=True))
         bar.addAction(bulk_action)
+        bar.addAction(fill_action)
         bar.addAction(self.restart_action)
         bar.addAction(settings)
         bar.addWidget(more)
@@ -719,14 +723,17 @@ class MainWindow(QMainWindow):
         dialog.exec()
         dialog.deleteLater()  # parented to this window, so it would otherwise live until exit
 
-    def open_bulk(self):
+    def open_fill_missing(self):
+        self.open_bulk(only_missing=True)
+
+    def open_bulk(self, only_missing=False):
         from .bulk_dialog import BulkDialog  # lazy: separate module, only needed here
 
         setup = self._art_setup()
         if setup is None:
             return
         dialog = BulkDialog(list(self.model.games), self.current_account().grid_dir, setup[0], self.http,
-                            setup[1], process.steam_running, self)
+                            setup[1], process.steam_running, self, steam=self.steam, only_missing=only_missing)
         dialog.applied.connect(self.refresh_art)
         dialog.exec()
         dialog.deleteLater()  # parented to this window, so it would otherwise live until exit

@@ -305,3 +305,33 @@ def test_user_preset_name_is_plain_text(tmp_path):
     choose(dlg, "<b>hi</b>")
     assert [a for a, box in dlg.checks.items() if box.isChecked()] == [Art.HERO] and dlg.kind.currentText() == "Both"
     assert dlg.sizes.textFormat() == Qt.PlainText
+
+
+def test_fill_missing_mode_looks_up_by_itself_and_writes_nothing(tmp_path):
+    steam = tmp_path / "steam"
+    (steam / "appcache" / "librarycache").mkdir(parents=True)
+    (steam / "appcache" / "librarycache" / "620_library_600x900.jpg").write_bytes(b"x")
+    dlg, grid, seen = make(tmp_path)
+    dlg.steam = steam
+    dlg.no_art.setEnabled(True)
+    dlg.no_art.setChecked(True)
+    dlg.preview_btn.click()
+    settle()
+    assert "Nothing is missing" not in dlg.summary.text()  # wide/hero/logo have no Steam art
+    assert {j.art for j in dlg.jobs}.isdisjoint({Art.CAPSULE})
+    d2 = BulkDialog([Game(620, "Portal 2", installed=True)], grid, dlg.client, dlg.http, dlg.store, lambda: False,
+                    presets_path=tmp_path / "p.json", steam=steam, only_missing=True)
+    assert d2.no_art.isChecked() and not d2.checks[Art.ICON].isChecked()
+    assert d2.jobs == []  # nothing before the event loop runs
+    settle()
+    assert d2.jobs and d2.apply_btn.isEnabled()
+    assert not list(grid.iterdir())  # lookup only: nothing written until Apply
+
+
+def test_nothing_missing_is_said_plainly(tmp_path):
+    dlg, grid, _ = make(tmp_path)
+    for a in dlg.checks:
+        dlg.checks[a].setChecked(False)
+    dlg.preview_btn.click()
+    settle()
+    assert dlg.summary.text().startswith("Nothing is missing")

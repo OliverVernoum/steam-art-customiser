@@ -46,3 +46,10 @@ def test_steam_default_newer_cache_names(tmp_path):
     assert steam_default(steam, 1091500, Art.WIDE) == sub / "library_header.jpg"
     (sub / "library_600x900.jpg").write_bytes(PNG_1X1)
     assert steam_default(steam, 1091500) == sub / "library_600x900.jpg"  # the classic name still comes first
+
+
+def test_steam_default_finds_old_style_png_logo(tmp_path):
+    cache = tmp_path / "appcache" / "librarycache"
+    cache.mkdir(parents=True)
+    (cache / "620_logo.png").write_bytes(b"x")
+    assert steam_default(tmp_path, 620, Art.LOGO) == cache / "620_logo.png"

@@ -32,9 +32,13 @@ class Job:
     done: bool = False
 
 
-def missing(games: list[Game], grid: Path, arts: list[Art]) -> list[Job]:
-    """One job per (game, art type) that has no custom art yet."""
-    return [Job(g, a) for g in games for a in arts if not artnames.existing(grid, g.appid, a)]
+def missing(games: list[Game], grid: Path, arts: list[Art], steam: Path | None = None) -> list[Job]:
+    """One job per (game, art type) that has no custom art yet.
+
+    With `steam`, slots where Steam's own cached art exists are skipped too (no art at all).
+    """
+    return [Job(g, a) for g in games for a in arts if not artnames.existing(grid, g.appid, a)
+            and not (steam and artnames.steam_default(steam, g.appid, a))]
 
 
 def plan(jobs: list[Job], client: sgdb.Client, filters: dict[Art, dict] | None = None,

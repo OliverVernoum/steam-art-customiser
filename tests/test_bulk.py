@@ -116,3 +116,14 @@ def test_plan_asks_for_webp_only_when_animated(setup):
     assert seen == [(Art.CAPSULE, ("static",), ("image/png", "image/jpeg")), (Art.ICON, ("static",), ("image/png",)),
                     (Art.CAPSULE, ("animated",), ("image/png", "image/jpeg", "image/webp")),
                     (Art.ICON, ("animated",), ("image/png",))]  # SteamGridDB icons are never WebP
+
+
+def test_missing_with_steam_path_skips_steam_art(tmp_path):
+    steam = tmp_path / "steam"
+    (steam / "appcache" / "librarycache").mkdir(parents=True)
+    (steam / "appcache" / "librarycache" / "620_library_600x900.jpg").write_bytes(b"x")
+    grid = tmp_path / "grid"
+    grid.mkdir()
+    games = [Game(620, "Portal 2"), Game(3001019365, "Emu", kind="shortcut")]
+    assert [j.game.appid for j in bulk.missing(games, grid, [Art.CAPSULE])] == [620, 3001019365]
+    assert [j.game.appid for j in bulk.missing(games, grid, [Art.CAPSULE], steam)] == [3001019365]
