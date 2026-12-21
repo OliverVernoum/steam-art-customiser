@@ -17,6 +17,9 @@ class Art(Enum):
     ICON = "_icon"
 
 
+# What makes up a game's Steam library page. Icons are left out: Steam names its cached ones differently.
+LIBRARY_ARTS = (Art.CAPSULE, Art.WIDE, Art.HERO, Art.LOGO)
+
 # Every extension we may find in grid/. We only *write* .png and .jpg.
 EXTS = (".png", ".jpg", ".jpeg", ".tga", ".ico", ".webp")
 

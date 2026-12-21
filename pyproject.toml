@@ -1,6 +1,6 @@
 [project]
 name = "steamart"
-version = "1.3.1"
+version = "1.4.0"
 description = "Apply SteamGridDB artwork to your local Steam library"
 requires-python = ">=3.12"
 license = {text = "MIT"}

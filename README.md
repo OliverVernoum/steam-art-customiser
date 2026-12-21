@@ -7,6 +7,8 @@ A small desktop app (Python 3.12 + PySide6) that reads your local Steam library,
 - **Library grid** of installed Steam games and non-Steam shortcuts (games you added to Steam by hand). Thumbnails show your custom art, or Steam's own cached art if you have none.
 - **Search** box, a **Show** filter (All / Steam installed / Not installed / Non-Steam) and a **Missing capsule art only** filter.
 - **Per-game art browser** (double-click a game): tabs for Capsule, Wide, Hero, Logo and Icon; style, size, type (static/animated) and NSFW/humor filters; paging (50 per page); thumbnail previews; author, score and size details; a "View on SteamGridDB" attribution link; **Apply** and **Revert this game**. For non-Steam shortcuts it searches SteamGridDB by name and lets you pick the match.
+- **See it in Steam** (in the art browser): previews the selected art on a mock Steam library page beside the game's other art, before anything is written.
+- **Coverage badge:** a cover marked e.g. **2/4** has only two of its four library images (capsule, wide, hero, logo). Hover to see which are missing. Complete games show no badge; uninstalled games are never marked.
 - **Bulk apply** (toolbar button; dry run, progress bar, cancel): see [Bulk apply](#bulk-apply).
 - **Owned games** that are not installed appear too (tooltip "Owned, not installed", shown under Show > Not installed) if you save a Steam Web API key in **Settings**. See [Optional: Steam Web API key](#optional-steam-web-api-key).
 - **Backups and revert**: see [Backups](#backups).
@@ -199,6 +201,7 @@ Before the app changes a file it copies the original away (`steamart/backup.py`)
 | `steam/shortcuts.py` | Reads non-Steam shortcuts and works out their app ids. |
 | `steam/process.py` | Detects whether Steam is running, and shuts it down/starts it via `steam://` URLs. |
 | `steam/webapi.py` | Fetches your owned games from the Steam Web API with your own key (optional) so uninstalled games show up. Keeps the key out of errors and logs. The list is cached on disk for 6 hours (never the key itself), used again when you're offline, and refetched with **Refresh owned games**. |
+| `ui/steam_preview.py` | The "See it in Steam" mock-up: draws a game's hero, logo, capsule and wide art together. |
 | `ui/main_window.py` | Main window: account picker, search and filters, game grid, toolbar actions (Settings menu for API keys, Bulk apply, Revert all, Art packs, Restart Steam). Fetches owned games in the background. |
 | `ui/art_browser.py` | Per-game art browser dialog. Network calls run in worker threads so the window never freezes. |
 | `ui/artpack_dialog.py` | The import preview window: a table of the pack's images and their matches, with Import, progress and Cancel. |

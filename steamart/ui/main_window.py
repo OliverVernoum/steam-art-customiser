@@ -14,8 +14,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, 
                                QStackedWidget, QStyle, QStyledItemDelegate, QToolBar, QToolButton, QVBoxLayout,
                                QWidget)
 
-from .. import __version__, secrets, sgdb, updates
-from ..artnames import EXTS, Art, existing, filename, steam_default
+from .. import __version__, bulk, secrets, sgdb, updates
+from ..artnames import EXTS, LIBRARY_ARTS, Art, existing, filename, steam_default
 from ..backup import BackupStore
 from ..steam import process
 from ..steam.library import installed_games
@@ -30,6 +30,7 @@ THUMB_CACHE_KB = 100 * 1024  # Qt's default (10 MB) holds only ~100 capsules, so
 STEAM_PATH_KEY = "steam_path"  # QSettings: the Steam folder the user picked with "Locate Steam folder…"
 NO_ART_ROLE = Qt.UserRole + 1  # True once loading found no art for the game
 CUSTOM_ROLE = Qt.UserRole + 2  # True if the game has custom capsule art
+COVERAGE_ROLE = Qt.UserRole + 3  # "2/4" when some library art is missing, else None
 _UNKNOWN = object()  # art path not resolved yet
 
 
@@ -107,16 +108,20 @@ class _OwnedTask(QRunnable):
 
 
 class _ThumbSignals(QObject):
-    done = Signal(object, object, object, object, object)  # token, row, appid (may exceed int32), path, QImage
+    done = Signal(object, object, object, object, object, object)
+    # token, row, appid (may exceed int32), path, QImage, missing art types
 
 
 class _ThumbTask(QRunnable):
-    """Find and decode one capsule off the UI thread. QImage is safe here; QPixmap is not."""
+    """Find and decode one capsule, and see which art the game lacks, off the UI thread.
 
-    def __init__(self, signals, token, row, appid, path, steam):
+    QImage is safe here; QPixmap is not.
+    """
+
+    def __init__(self, signals, token, row, game, path, steam, grid):
         super().__init__()
-        self.signals, self.token, self.row, self.appid = signals, token, row, appid
-        self.path, self.steam = path, steam
+        self.signals, self.token, self.row, self.game, self.appid = signals, token, row, game, game.appid
+        self.path, self.steam, self.grid = path, steam, grid
 
     def run(self):
         path = self.path
@@ -127,7 +132,10 @@ class _ThumbTask(QRunnable):
         if reader and reader.size().isValid():
             reader.setScaledSize(reader.size().scaled(ICON, Qt.KeepAspectRatio))  # decode small, not 600x900
             image = reader.read()
-        self.signals.done.emit(self.token, self.row, self.appid, path, image)
+        # Not for uninstalled games: Steam may simply not have cached their art yet.
+        lacks = ([j.art for j in bulk.missing([self.game], self.grid, LIBRARY_ARTS, self.steam)]
+                 if self.game.installed and self.grid else [])
+        self.signals.done.emit(self.token, self.row, self.appid, path, image, lacks)
 
 
 class GameModel(QAbstractListModel):
@@ -135,6 +143,7 @@ class GameModel(QAbstractListModel):
         super().__init__()
         self.steam, self.grid, self.games = steam, grid, list(games)
         self.art_paths = {}  # appid -> art file; resolving it walks the disk, so do it once
+        self.lacks = {}  # appid -> art types with neither custom nor Steam art (same rule as Fill missing art)
         self.no_art = set()  # appids whose art is missing or unreadable
         self.loading = set()  # appids with a thumbnail task in flight, so each is requested once
         self.token = 0  # bumped on reset: results for the old rows/account are dropped
@@ -169,6 +178,7 @@ class GameModel(QAbstractListModel):
     def clear_art_cache(self):
         self.art_paths.clear()
         self.no_art.clear()
+        self.lacks.clear()
         QPixmapCache.clear()
         self._new_generation()
 
@@ -184,20 +194,22 @@ class GameModel(QAbstractListModel):
         if appid not in self.no_art and appid not in self.loading:
             self.loading.add(appid)
             QThreadPool.globalInstance().start(_ThumbTask(
-                self.thumbs, self.token, row, appid, self.art_paths.get(appid, _UNKNOWN), self.steam))
+                self.thumbs, self.token, row, self.games[row], self.art_paths.get(appid, _UNKNOWN), self.steam,
+                self.grid))
         return None
 
-    def _thumb_done(self, token, row, appid, path, image):
+    def _thumb_done(self, token, row, appid, path, image, lacks):
         if token != self.token:
             return  # the library or account changed since this was requested
         self.loading.discard(appid)
         self.art_paths[appid] = path
+        self.lacks[appid] = lacks
         if image.isNull():
             self.no_art.add(appid)
         else:
             QPixmapCache.insert(self._key(appid), QPixmap.fromImage(image))
         index = self.index(row)
-        self.dataChanged.emit(index, index, [Qt.DecorationRole, NO_ART_ROLE])
+        self.dataChanged.emit(index, index, [Qt.DecorationRole, NO_ART_ROLE, COVERAGE_ROLE, Qt.ToolTipRole])
 
     def data(self, index, role=Qt.DisplayRole):
         if not index.isValid():
@@ -207,12 +219,14 @@ class GameModel(QAbstractListModel):
         if role == Qt.DecorationRole:
             return self._pixmap(index.row())
         game = self.games[index.row()]
-        if role == Qt.ToolTipRole and game.kind == "shortcut":
-            return "Non-Steam shortcut"
-        if role == Qt.ToolTipRole and not game.installed:
-            return "Owned, not installed"
-        if role == Qt.ToolTipRole:
-            return game.name  # the tile may elide it
+        if role in (Qt.ToolTipRole, Qt.AccessibleDescriptionRole):
+            text = ("Non-Steam shortcut" if game.kind == "shortcut" else
+                    game.name if game.installed else "Owned, not installed")  # the tile may elide the name
+            lacks = self.lacks.get(game.appid)
+            return f"{text}\nMissing: {', '.join(a.name.title() for a in lacks)}" if lacks else text
+        if role == COVERAGE_ROLE:
+            lacks = self.lacks.get(game.appid)
+            return f"{len(LIBRARY_ARTS) - len(lacks)}/{len(LIBRARY_ARTS)}" if lacks else None
         if role == Qt.UserRole:
             return game
         if role == NO_ART_ROLE:
@@ -248,6 +262,21 @@ class GameDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
         return GRID - QSize(6, 6)
 
+    @staticmethod
+    def _pill(p, font, text, top_right, fill, ink):
+        small = QFont(font)
+        small.setPointSizeF(small.pointSizeF() * 0.8)
+        small.setBold(True)
+        p.setFont(small)
+        badge = p.fontMetrics().boundingRect(text).adjusted(-6, -2, 6, 2)
+        badge.moveTopRight(top_right)
+        p.setPen(Qt.NoPen)
+        p.setBrush(fill)
+        p.drawRoundedRect(QRectF(badge), badge.height() / 2, badge.height() / 2)
+        p.setPen(ink)
+        p.drawText(badge, Qt.AlignCenter, text)
+        p.setFont(font)
+
     def paint(self, p, option, index):
         pal, r = option.palette, option.rect
         selected = bool(option.state & QStyle.State_Selected)
@@ -282,18 +311,10 @@ class GameDelegate(QStyledItemDelegate):
             p.drawText(cover.adjusted(0, 0, 0, -10), Qt.AlignHCenter | Qt.AlignBottom, "No art")
             p.setFont(option.font)
         if index.data(CUSTOM_ROLE):
-            small = QFont(option.font)
-            small.setPointSizeF(small.pointSizeF() * 0.8)
-            small.setBold(True)
-            p.setFont(small)
-            badge = p.fontMetrics().boundingRect("Custom").adjusted(-6, -2, 6, 2)
-            badge.moveTopRight(cover.topRight() + QPoint(-6, 6))
-            p.setPen(Qt.NoPen)
-            p.setBrush(pal.color(QPalette.Highlight))
-            p.drawRoundedRect(QRectF(badge), badge.height() / 2, badge.height() / 2)
-            p.setPen(pal.color(QPalette.HighlightedText))
-            p.drawText(badge, Qt.AlignCenter, "Custom")
-            p.setFont(option.font)
+            self._pill(p, option.font, "Custom", cover.topRight() + QPoint(-6, 6),
+                       pal.color(QPalette.Highlight), pal.color(QPalette.HighlightedText))
+        if coverage := index.data(COVERAGE_ROLE):  # only when something is missing
+            self._pill(p, option.font, coverage, cover.bottomRight() + QPoint(-6, -24), QColor(0, 0, 0, 200), Qt.white)
         if selected:
             p.setPen(QPen(pal.color(QPalette.Highlight), 3))
             p.setBrush(Qt.NoBrush)
@@ -718,7 +739,7 @@ class MainWindow(QMainWindow):
         if setup is None:
             return
         dialog = ArtBrowser(game, self.current_account().grid_dir, setup[0], self.http, setup[1],
-                            process.steam_running, self)
+                            process.steam_running, self, steam=self.steam)
         dialog.applied.connect(self.refresh_art)
         dialog.exec()
         dialog.deleteLater()  # parented to this window, so it would otherwise live until exit

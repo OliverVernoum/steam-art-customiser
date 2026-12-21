@@ -5,8 +5,12 @@ to main publishes the release automatically (see `.github/workflows/release.yml`
 
 ## v1.4.0
 
-**Fill in blank games in one go, and the Icon and Logo tabs work again.** The app offers this update itself.
+**See art in place before you apply it, fill blank games in one go, and the Icon and Logo tabs work again.** The app offers this update itself.
 
+- New **See it in Steam** button in the art browser: shows the selected art on a mock Steam library page, beside the
+  game's other art, before you apply it.
+- New coverage badges: a cover marked **2/4** has only two of its four library images (capsule, wide, hero, logo).
+  Hover to see what's missing. Complete and uninstalled games show no badge.
 - New **Fill missing art** toolbar button: finds items with no custom art and none from Steam (non-Steam games
   included) and picks SteamGridDB's top-rated image for each. Nothing is written until you press **Apply**.
 - Bulk apply has a matching **Only items with no art at all** checkbox.

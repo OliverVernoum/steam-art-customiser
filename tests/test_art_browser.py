@@ -617,3 +617,33 @@ def test_filters_only_send_values_the_endpoint_accepts(tmp_path, tab, kind):
     for i in range(f.dims.count() if f.dims else 0):
         f.dims.setCurrentIndex(i)
         assert set(f.query()["dimensions"]) <= set(dims)
+
+
+def test_see_it_in_steam_uses_selected_art_and_writes_nothing(tmp_path, monkeypatch):
+    from steamart.artnames import Art
+    from steamart.ui import steam_preview
+
+    shown = []
+    monkeypatch.setattr(steam_preview, "show", lambda parent, name, images, new: shown.append((name, images, new)))
+    dlg, grid, _, seen = make(tmp_path, Game(620, "Portal 2"))
+    grid.mkdir(exist_ok=True)
+    (grid / "620_hero.png").write_bytes(PNG_1X1)
+    dlg.results.setCurrentRow(0)
+    dlg.mock_btn.click()
+    assert not dlg.mock_btn.isEnabled()
+    settle(dlg)
+    name, images, new = shown[0]
+    assert new is Art.CAPSULE and not images[Art.CAPSULE].isNull() and not images[Art.HERO].isNull()
+    assert images[Art.LOGO] is None and dlg.mock_btn.isEnabled()
+    assert any(path.startswith("/g/") for path in seen)  # the full image, not the thumbnail
+    assert [p.name for p in grid.iterdir()] == ["620_hero.png"]
+    assert not steam_preview.compose(name, images, new).isNull()
+
+
+def test_see_it_in_steam_reports_a_failed_download(tmp_path):
+    dlg, *_ = make(tmp_path, Game(620, "Portal 2"),
+                   lambda r: httpx.Response(500) if r.url.path.startswith("/g/") else None)
+    dlg.results.setCurrentRow(0)
+    dlg.mock_btn.click()
+    settle(dlg)
+    assert dlg.mock_btn.isEnabled() and "Download failed" in dlg.status.text()

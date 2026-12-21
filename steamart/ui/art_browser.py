@@ -18,9 +18,10 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabe
                                QFrame, QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget)
 
 from steamart import apply, bulk, presets, sgdb
-from steamart.artnames import Art
+from steamart.artnames import LIBRARY_ARTS, Art, existing, steam_default
 from steamart.backup import BackupStore
 from steamart.steam.library import Game
+from steamart.ui import steam_preview
 from steamart.ui.theme import primary
 
 TABS = [("Capsule", Art.CAPSULE, sgdb.GRID_STYLES, sgdb.GRID_DIMENSIONS),
@@ -222,8 +223,9 @@ class ArtBrowser(QDialog):
     applied = Signal()  # after any successful apply or revert, so the main window can reload thumbnails
 
     def __init__(self, game: Game, grid: Path, client: sgdb.Client, http: httpx.Client, store: BackupStore,
-                 steam_running: Callable[[], bool], parent=None, presets_path=None):
+                 steam_running: Callable[[], bool], parent=None, presets_path=None, steam=None):
         super().__init__(parent)
+        self.steam = steam  # Steam folder, for its own art in the "See it in Steam" mock-up
         self.presets = presets.load(presets_path or presets.default_path())
         self.game, self.grid, self.client, self.http = game, grid, client, http
         self.store, self.steam_running = store, steam_running
@@ -344,6 +346,10 @@ class ArtBrowser(QDialog):
         self.apply_btn.setAccessibleName("Apply selected artwork")
         self.apply_btn.setEnabled(False)
         self.apply_btn.clicked.connect(self._apply)
+        self.mock_btn = QPushButton("See it in Steam")
+        self.mock_btn.setAccessibleName("Preview the selected artwork on a mock Steam library page")
+        self.mock_btn.setToolTip("Preview the selected artwork beside this game's other art. Nothing is changed.")
+        self.mock_btn.clicked.connect(self._mock)
         self.revert_btn = QPushButton("Revert this game")
         self.revert_btn.setAccessibleName("Revert this game to its original artwork")
         self.revert_btn.clicked.connect(self._revert)
@@ -352,6 +358,7 @@ class ArtBrowser(QDialog):
         self.status.setAccessibleName("Status")
         self.status.setWordWrap(True)
         buttons.addWidget(self.apply_btn)
+        buttons.addWidget(self.mock_btn)
         buttons.addWidget(self.revert_btn)
         buttons.addSpacing(8)
         buttons.addWidget(self.status, 1)
@@ -428,6 +435,9 @@ class ArtBrowser(QDialog):
             return self._on_search(result)
         if kind == "apply":
             return self._on_applied(result)
+        if kind == "mock":
+            self._mock_finished("")
+            return steam_preview.show(self, self.game.name, *result)
         if kind == "video":
             return self._play(result) if token == self._video_token else None
         if kind == "tile":
@@ -444,6 +454,8 @@ class ArtBrowser(QDialog):
             return
         if kind == "apply":
             return self._apply_failed(exc)
+        if kind == "mock":
+            return self._mock_finished(describe(exc))
         if kind == "video":
             return self._video_failed() if token == self._video_token else None
         if kind == "thumb" or token != self._token:
@@ -686,6 +698,33 @@ class ArtBrowser(QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         self._sync_timer.start()
+
+    # --- "See it in Steam" mock-up ---
+    def _mock(self):
+        item, art = self.results.currentItem(), self.art
+        asset = item.data(Qt.UserRole) if item and art in LIBRARY_ARTS else None
+
+        def current(slot):
+            path = next(iter(existing(self.grid, self.game.appid, slot)), None) or (
+                self.steam and steam_default(self.steam, self.game.appid, slot))
+            try:
+                return _decode(path.read_bytes(), steam_preview.WIDTH) if path else None
+            except OSError:  # removed or locked meanwhile: drawn as an empty slot
+                return None
+
+        def work():
+            images = {slot: current(slot) for slot in LIBRARY_ARTS if not (asset and slot is art)}
+            if asset:
+                images[art] = _decode(apply.download(asset["url"], self.http), steam_preview.WIDTH)
+            return images, art if asset else None
+
+        self.mock_btn.setEnabled(False)
+        self._status("Building the Steam preview…")
+        self._run(work, None, "mock")
+
+    def _mock_finished(self, text):
+        self.mock_btn.setEnabled(True)
+        self._status(text)
 
     # --- apply / revert ---
     def _apply(self):

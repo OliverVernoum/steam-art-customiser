@@ -571,3 +571,25 @@ def test_two_line_names_elide(app):
     lines = _two_lines("A very long game name that cannot possibly fit on two short lines", QFont(), 100)
     assert len(lines) == 2 and lines[1].endswith("…")
     assert _two_lines("Portal", QFont(), 100) == ["Portal"]
+
+
+def test_coverage_badge_counts_missing_library_art(app, tmp_path):
+    from steamart.steam.library import Game
+    from steamart.ui.main_window import COVERAGE_ROLE, GameModel
+    from tests.fakesteam import PNG_1X1
+
+    steam, grid = tmp_path / "steam", tmp_path / "grid"
+    cache = steam / "appcache" / "librarycache"
+    cache.mkdir(parents=True)
+    grid.mkdir()
+    for name in ("620_library_600x900.jpg", "620_header.jpg", "620_library_hero.jpg", "620_logo.png",
+                 "440_library_600x900.jpg"):
+        (cache / name).write_bytes(PNG_1X1)
+    (grid / "440.png").write_bytes(PNG_1X1)  # custom art counts too
+    model = GameModel(steam, grid, [Game(620, "Portal 2", installed=True), Game(440, "TF2", installed=True),
+                                    Game(730, "CS2")])  # owned, not installed: Steam may not have cached its art
+    for row in range(3):
+        model.data(model.index(row), Qt.DecorationRole)
+    _settle(app)
+    assert [model.data(model.index(r), COVERAGE_ROLE) for r in range(3)] == [None, "2/4", None]
+    assert model.data(model.index(1), Qt.ToolTipRole) == "TF2\nMissing: Hero, Logo"
